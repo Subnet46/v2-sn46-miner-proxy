@@ -1,13 +1,14 @@
 //! The response cleaner's and the pipeline's corner cases, one named test each. The table in
 //! `campaigns/v2-prototype-20261126/corner-cases-wire.md` points here.
 
+use sn46_hop::tap::Tap;
 use sn46_types::upstream::{ModelCheck, UsageReport};
 use sn46_wire::classify::{Scope, Signal, UsageError};
 use sn46_wire::clean::{
     CleanConfig, CleanConfigError, Cleaner, Dropped, Emitted, OPENAI_FIELDS, StripRule,
 };
 use sn46_wire::sse::{EVENT_BYTES_MAX, SplitError};
-use sn46_wire::stream::{ProxyStream, Tap, Totals};
+use sn46_wire::stream::{ProxyStream, Totals};
 
 const PUBLIC: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 const UPSTREAM: &str = "deepseek-v4.1-flash-1017";

@@ -11,10 +11,11 @@ workspace = true
 [dependencies]
 # Chunks arrive and leave as `Bytes`.
 bytes = "1"
-# Line ends and string ends are found with SIMD (experiment M: the splitter and the string scan).
+# Carriage returns are found with SIMD in the cleaner (experiment M).
 memchr = "2"
 # One SIMD UTF-8 check per event or body instead of one per string (experiment M1, M7).
 simdutf8 = "0.1"
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "bbe266035f05d87b5b366802a746b0c8bf977e8e" }
 sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "bbe266035f05d87b5b366802a746b0c8bf977e8e" }
 thiserror = "2"
 
