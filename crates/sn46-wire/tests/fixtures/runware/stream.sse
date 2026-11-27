@@ -1,0 +1,28 @@
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"We"}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":" need answer. User asks \""}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":"Say hello in five words.\""}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":" Need exactly five words?"}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":" We"}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":" need say hello"}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":" in five words. Could be"}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":" \"Hello there,"}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":" how are you?\""}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":" That"}}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[{"index":0,"delta":{"reasoning_content":"'s 5"},"finish_reason":"length"}],"usage":null}
+
+data: {"id":"chatcmpl-rw-0000000000000000fixture1","object":"chat.completion.chunk","created":1795178800,"model":"deepseek:v4.1@flash-1017","choices":[],"usage":{"prompt_tokens":36,"completion_tokens":40,"total_tokens":76,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":40},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0,"ephemeral_24h_input_tokens":0}}}
+
+: ping
+
+data: [DONE]
+
