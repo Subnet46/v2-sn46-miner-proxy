@@ -44,27 +44,8 @@ pub enum Signal {
     Other,
 }
 
-/// Why a usage object gives no token counts. Each carries what was read, so nothing is lost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum UsageError {
-    /// `prompt_tokens` or `completion_tokens` is absent or null.
-    #[error("usage without prompt_tokens or completion_tokens")]
-    Missing,
-    /// A count that is not a plain non-negative integer below 2^64 (negative, fractional,
-    /// exponent, string), or a details member that is not an object.
-    #[error("a usage count that is not a non-negative integer")]
-    NotACount,
-    /// The same count twice in one usage object: first-wins and last-wins readers disagree.
-    #[error("a usage count given twice")]
-    Duplicate,
-    /// `prompt_tokens_details.cached_tokens` and `prompt_cache_hit_tokens` are both present and
-    /// differ.
-    #[error("the two spellings of cached tokens disagree")]
-    CachedDisagree { standard: u64, vendor: u64 },
-    /// Cached above prompt, or reasoning above completion.
-    #[error("impossible token counts")]
-    Impossible(TokenCounts),
-}
+/// Why a usage object gives no token counts: the shared type, as the report carries it.
+pub use sn46_types::upstream::UsageError;
 
 /// What the event's top-level `usage` member was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

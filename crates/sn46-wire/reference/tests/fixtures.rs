@@ -2,7 +2,7 @@
 //! against v1 (`relaycore`) and against the slow references.
 
 use sn46_wire::classify::{Signal, UsageSeen, classify};
-use sn46_wire::stream::ModelSeen;
+use sn46_types::upstream::ModelCheck;
 use sn46_wire_reference::v1::Mask;
 use sn46_wire_reference::{chunk, mine, split, v1};
 
@@ -98,7 +98,7 @@ fn cleaner_output_is_byte_identical_to_v1_for_every_chunking_of_every_fixture() 
                 for chunks in mine::chunkings(&stream) {
                     let (out, totals) = mine::cleaned(chunks.iter().copied(), strip, true, upstream_model(provider));
                     assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&expected), "{provider} {mask:?}");
-                    assert_eq!(totals.model, ModelSeen::Expected, "{provider}");
+                    assert_eq!(totals.model, ModelCheck::Expected, "{provider}");
                     assert!(totals.done && totals.terminal && totals.errors == 0 && totals.unreadable == 0);
                     assert!(matches!(totals.usage, Some(Ok(_))), "{provider}: {:?}", totals.usage);
                     chunkings += 1;

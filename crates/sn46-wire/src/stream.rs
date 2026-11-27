@@ -7,21 +7,11 @@
 
 use bytes::Bytes;
 use sn46_types::units::Tokens;
-use sn46_types::upstream::UpstreamReport;
+use sn46_types::upstream::{ModelCheck, RawModel, UpstreamReport, UsageReport};
 
 use crate::classify::{self, Signal, UsageError, UsageSeen, Verdict};
 use crate::clean::{Cleaner, Dropped, Emitted};
 use crate::sse::{Event, Origin, SplitError, Splitter};
-
-/// Whether the provider named the model it was asked for, in the first event that named one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ModelSeen {
-    /// No event carried a `model` string.
-    #[default]
-    Unnamed,
-    Expected,
-    Other,
-}
 
 /// What a stream added up to. Fixed size, `Copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,7 +38,9 @@ pub struct Totals {
     /// The LAST usage object of the stream. An earlier valid one does not survive a later broken
     /// one: the last word is what the provider bills by.
     pub usage: Option<Result<Tokens, UsageError>>,
-    pub model: ModelSeen,
+    pub model: ModelCheck,
+    /// The first model id the provider named.
+    pub raw_model: Option<RawModel>,
 }
 
 impl Totals {
@@ -79,9 +71,10 @@ impl Totals {
         if let UsageSeen::Object(counts) = verdict.usage {
             self.usage = Some(counts);
         }
-        if let (ModelSeen::Unnamed, Some(model)) = (self.model, verdict.model) {
+        if let (ModelCheck::Unnamed, Some(model)) = (self.model, verdict.model) {
             self.model =
-                if model.is(expected_model) { ModelSeen::Expected } else { ModelSeen::Other };
+                if model.is(expected_model) { ModelCheck::Expected } else { ModelCheck::Other };
+            self.raw_model = Some(RawModel::from_provider(model.as_written()));
         }
         debug_assert!(self.tokens <= self.events);
         debug_assert!(self.errors <= self.events);
@@ -94,21 +87,21 @@ impl Totals {
         (self.done || self.finished) && self.errors == 0
     }
 
-    /// The report the router settles by, and the reason when the provider's usage could not be
-    /// used (`UpstreamReport` has no place for it).
-    pub fn report(&self) -> (UpstreamReport, Option<UsageError>) {
-        let (usage, flaw) = match self.usage {
-            Some(Ok(tokens)) => (Some(tokens), None),
-            Some(Err(flaw)) => (None, Some(flaw)),
-            None => (None, None),
+    /// The report the router settles by.
+    pub fn report(&self) -> UpstreamReport {
+        let usage = match self.usage {
+            Some(Ok(tokens)) => UsageReport::Counted(tokens),
+            Some(Err(flaw)) => UsageReport::Flawed(flaw),
+            None => UsageReport::Absent,
         };
         let report = UpstreamReport {
-            model_matches: self.model == ModelSeen::Expected,
+            model: self.model,
+            raw_model: self.raw_model,
             usage,
             complete: self.complete(),
         };
-        debug_assert!(report.usage.is_none() || flaw.is_none());
-        (report, flaw)
+        debug_assert_eq!(report.raw_model.is_some(), report.model != ModelCheck::Unnamed);
+        report
     }
 }
 
