@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use sn46_types::units::{TokenCounts, Tokens};
 
-use crate::json::{self, Elements, Item, KeyBuf, Member, Members, Step};
+use sn46_types::json::{self, Elements, Item, KeyBuf, Member, Members, Step};
 
 /// Deepest nesting accepted in one event. Recorded events nest 5 deep (a tool-call delta).
 pub const EVENT_DEPTH_MAX: u32 = 64;

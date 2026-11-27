@@ -20,7 +20,6 @@
 
 pub mod classify;
 pub mod clean;
-mod json;
 pub mod rewrite;
 pub mod sse;
 pub mod stream;

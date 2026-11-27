@@ -232,7 +232,7 @@ impl Cleaner {
             return Err(CleanConfigError::BadRule);
         }
         for rule in config.strip.iter().chain(kept) {
-            if rule.key.is_empty() || rule.key.len() >= crate::json::KEY_BYTES_MAX {
+            if rule.key.is_empty() || rule.key.len() >= sn46_types::json::KEY_BYTES_MAX {
                 return Err(CleanConfigError::BadRule);
             }
         }

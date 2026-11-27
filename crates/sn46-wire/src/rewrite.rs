@@ -26,7 +26,7 @@ use sn46_types::request::{BODY_BYTES_MAX, MAX_DEPTH, OutputLimit, ServingMode};
 use sn46_types::upstream::PrepareError;
 
 use crate::clean::json_plain;
-use crate::json::{self, KeyBuf, Member, Members, Scalars, Step};
+use sn46_types::json::{self, KeyBuf, Member, Members, Scalars, Step};
 
 /// Most keys a provider's remove list may hold.
 pub const REMOVE_KEYS_MAX: usize = 64;
