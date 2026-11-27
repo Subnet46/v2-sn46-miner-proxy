@@ -15,7 +15,7 @@ bytes = "1"
 memchr = "2"
 # One SIMD UTF-8 check per event or body instead of one per string (experiment M1, M7).
 simdutf8 = "0.1"
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "151221dd4e3df891bfea99a22bfc994a91efb6ca" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5d45a293dfb30dd9a92b5a78ab8bd8c995766e41" }
 thiserror = "2"
 
 [dev-dependencies]

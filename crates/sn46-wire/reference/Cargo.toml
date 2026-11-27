@@ -12,10 +12,11 @@ description = "Slow, obviously-right references for sn46-wire (serde and v1 rela
 [dependencies]
 bytes = "1"
 regex = "1"
-relaycore = { path = "../../../../proto/crates/relaycore" }
+# v1 relay at the commit the prototype copied (2f45fad), for the v1 differential tests only.
+relaycore = { package = "sn46-relay", git = "ssh://git@github.com/Subnet46/sn46-relay.git", rev = "2f45fad7e1bd9e537a718eb8a3127fffd53d1e1a" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sn46-types = { path = "../../sn46-types" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5d45a293dfb30dd9a92b5a78ab8bd8c995766e41" }
 sn46-wire = { path = ".." }
 
 [profile.release]
