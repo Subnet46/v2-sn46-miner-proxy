@@ -293,8 +293,9 @@ impl Rewrite {
         let folded = folded(key);
         let twin = self.known.iter().find(|known| known.folded == folded);
         match twin {
-            // Listed twice, or already a reasoning key: nothing to add.
-            Some(known) if known.rule == Rule::Remove && known.name == key => Ok(()),
+            // Listed twice, or already a reasoning key, in this or another spelling: nothing to
+            // add. Another spelling of a remove key is dropped already, as a look-alike.
+            Some(known) if known.rule == Rule::Remove => Ok(()),
             Some(_) => Err(RewriteConfigError::ReservedRemoveKey),
             None => {
                 self.known.push(Known { name: key.to_owned(), folded, rule: Rule::Remove });
