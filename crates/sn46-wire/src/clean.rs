@@ -109,14 +109,14 @@ pub(crate) fn json_plain(text: &str) -> bool {
         && text.bytes().all(|byte| matches!(byte, 0x20..=0x7E) && byte != b'"' && byte != b'\\')
 }
 
-fn quoted(text: &str) -> Vec<u8> {
+/// `"text"` into `value`, cleared first.
+fn quote_into(text: &str, value: &mut Vec<u8>) {
     debug_assert!(json_plain(text));
-    let mut value = Vec::with_capacity(text.len().saturating_add(2));
+    value.clear();
     value.push(b'"');
     value.extend_from_slice(text.as_bytes());
     value.push(b'"');
     debug_assert_eq!(value.len(), text.len().saturating_add(2));
-    value
 }
 
 /// The fields of an OpenAI chat completion and its chunks, by scope: a `keep_only` list to start
@@ -236,11 +236,13 @@ impl Cleaner {
                 return Err(CleanConfigError::BadRule);
             }
         }
+        let mut model_value = Vec::with_capacity(config.public_model.len().saturating_add(2));
+        quote_into(config.public_model, &mut model_value);
         let cleaner = Self {
             rules: config.strip,
             keep_only: config.keep_only,
             keep_comments: config.keep_comments,
-            model_value: quoted(config.public_model),
+            model_value,
             id_value: Vec::new(),
             scratch: Vec::new(),
         };
@@ -254,10 +256,7 @@ impl Cleaner {
         if !json_plain(id) {
             return Err(CleanConfigError::UnsafeId);
         }
-        self.id_value.clear();
-        self.id_value.push(b'"');
-        self.id_value.extend_from_slice(id.as_bytes());
-        self.id_value.push(b'"');
+        quote_into(id, &mut self.id_value);
         self.debug_check();
         Ok(())
     }
