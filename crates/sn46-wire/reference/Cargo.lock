@@ -1178,7 +1178,6 @@ dependencies = [
 name = "sn46-wire"
 version = "0.0.0"
 dependencies = [
- "bytes",
  "memchr",
  "simdutf8",
  "sn46-hop",
@@ -1190,7 +1189,6 @@ dependencies = [
 name = "sn46-wire-reference"
 version = "0.0.0"
 dependencies = [
- "bytes",
  "regex",
  "serde",
  "serde_json",

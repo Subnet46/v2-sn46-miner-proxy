@@ -10,7 +10,6 @@ description = "Slow, obviously-right references for sn46-wire (serde and v1 rela
 [workspace]
 
 [dependencies]
-bytes = "1"
 regex = "1"
 # v1 relay at the commit the prototype copied (2f45fad), for the v1 differential tests only.
 relaycore = { package = "sn46-relay", git = "ssh://git@github.com/Subnet46/sn46-relay.git", rev = "2f45fad7e1bd9e537a718eb8a3127fffd53d1e1a" }

@@ -303,7 +303,6 @@ dependencies = [
 name = "sn46-wire"
 version = "0.0.0"
 dependencies = [
- "bytes",
  "memchr",
  "serde",
  "serde_json",
