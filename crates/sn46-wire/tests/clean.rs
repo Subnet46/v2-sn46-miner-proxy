@@ -223,6 +223,20 @@ fn the_completion_id_is_ours_once_one_is_set() {
 }
 
 #[test]
+fn a_reset_stream_forgets_the_last_answers_completion_id() {
+    let mut proxy = proxy(&[], false);
+    proxy.cleaner_mut().set_completion_id("chatcmpl-first-answer").unwrap();
+    let stream = event(r#"{"id":"provider-id","choices":[]}"#);
+    let mut out = Vec::new();
+    proxy.feed(stream.as_bytes(), &mut out).unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("chatcmpl-first-answer"));
+    proxy.reset();
+    out.clear();
+    proxy.feed(stream.as_bytes(), &mut out).unwrap();
+    assert_eq!(out, stream.as_bytes(), "the next answer never carries the last one's id");
+}
+
+#[test]
 fn data_that_cannot_be_read_is_not_forwarded() {
     let good =
         event(r#"{"model":"deepseek-v4.1-flash-1017","choices":[{"delta":{"content":"hi"}}]}"#);

@@ -249,7 +249,7 @@ impl Cleaner {
     }
 
     /// The completion id every top-level `id` gets from now on: one per answer, the same in all
-    /// its events. Until one is set the provider's id passes.
+    /// its events, until the stream is reset. Until one is set the provider's id passes.
     pub fn set_completion_id(&mut self, id: &str) -> Result<(), CleanConfigError> {
         if !json_plain(id) {
             return Err(CleanConfigError::UnsafeId);
@@ -260,6 +260,11 @@ impl Cleaner {
         self.id_value.push(b'"');
         self.debug_check();
         Ok(())
+    }
+
+    /// The next answer has no completion id until one is set: the provider's passes.
+    pub(crate) fn clear_completion_id(&mut self) {
+        self.id_value.clear();
     }
 
     pub fn debug_check(&self) {

@@ -75,6 +75,8 @@ impl ProxyStream {
     /// Ready for the next stream; buffers keep their capacity.
     pub fn reset(&mut self) {
         self.splitter.reset();
+        // The last answer's id never reaches the next one (overnight review W4).
+        self.cleaning.cleaner.clear_completion_id();
         self.cleaning.totals = Totals::default();
         self.cleaning.dropped = [0; 3];
     }
