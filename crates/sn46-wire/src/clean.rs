@@ -283,7 +283,7 @@ impl Cleaner {
         out: &mut Vec<u8>,
     ) -> (Verdict<'d>, Emitted) {
         let text = source.get(data.clone()).unwrap_or(&[]);
-        let lead = text.len().saturating_sub(text.trim_ascii_start().len());
+        let (lead, _) = classify::trim_json(text);
         let mark = out.len();
         let mut writer = Writer {
             rules: self.rules,

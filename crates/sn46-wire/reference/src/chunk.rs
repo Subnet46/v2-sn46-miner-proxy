@@ -169,7 +169,7 @@ fn chunk(top: &[Entry]) -> Result<Read, ()> {
 
 /// Reads the data of one event.
 pub fn read(data: &[u8]) -> Read {
-    let trimmed = data.trim_ascii();
+    let trimmed = json_trimmed(data);
     if trimmed == b"[DONE]" {
         return Read::plain(Signal::Done, false);
     }
@@ -181,6 +181,9 @@ pub fn read(data: &[u8]) -> Read {
 /// `relaycore::sse::classify` (serde skipping values it does not need, and serde's derive reading a struct from an
 /// array by position).
 pub fn v1_leniency(data: &[u8]) -> Option<&'static str> {
+    if json_trimmed(data) != data.trim_ascii() {
+        return Some("a form feed around the data, which v1 trims and JSON does not read");
+    }
     let trimmed = data.trim_ascii();
     let Ok(text) = std::str::from_utf8(trimmed) else { return Some("invalid UTF-8 in a skipped string") };
     let depth = text.bytes().fold((0i64, 0i64), |(now, max), b| match b {
@@ -213,4 +216,12 @@ fn positional(data: &[u8]) -> bool {
         }),
         _ => false,
     })
+}
+
+/// JSON's whitespace only (RFC 8259: space, tab, LF, CR), written out apart from the walker's.
+fn json_trimmed(data: &[u8]) -> &[u8] {
+    let json_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let start = data.iter().position(|b| !json_space(b)).unwrap_or(data.len());
+    let end = data.iter().rposition(|b| !json_space(b)).map_or(start, |at| at + 1);
+    &data[start..end]
 }
