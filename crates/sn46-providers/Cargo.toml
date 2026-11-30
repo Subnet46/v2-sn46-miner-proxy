@@ -1,0 +1,22 @@
+[package]
+name = "sn46-providers"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "The compiled-in provider table: where each provider is, what it is called there, and what it accepts. Never configuration."
+
+[lints]
+workspace = true
+
+[features]
+# Dev builds only: the fake provider's entry (its URL comes from `SN46_FAKE_URL` in the dev proxy).
+dev = ["sn46-types/dev"]
+
+[dependencies]
+# The rewrite and cleaner settings each entry is built into (limit key, remove keys, allow lists).
+sn46-wire = { path = "../sn46-wire" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+
+[dev-dependencies]
+# Reads the provider-check record the whitelisted entries are checked against.
+serde_json = "1"

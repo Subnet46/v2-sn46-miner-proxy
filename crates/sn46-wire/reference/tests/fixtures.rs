@@ -129,7 +129,7 @@ fn json_bodies_are_cleaned_like_v1_and_error_bodies_are_withheld() {
     use sn46_wire::clean::{CleanConfig, Cleaner, Dropped, Emitted};
     for provider in PROVIDERS {
         for (mask, strip) in [(Mask::None, &[][..]), (Mask::DeepInfra, mine::COST)] {
-            let cleaner = Cleaner::new(CleanConfig { public_model: mine::PUBLIC, strip, keep_only: None, keep_comments: true }).unwrap();
+            let cleaner = Cleaner::new(CleanConfig { public_model: mine::PUBLIC, strip, keep_only: None, keep_comments: true, force_shape: false }).unwrap();
             let body = fixture(provider, "json.json");
             let mut out = Vec::new();
             let (verdict, emitted) = cleaner.document(&body, &mut out);

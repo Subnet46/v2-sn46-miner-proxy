@@ -21,6 +21,17 @@
 //!   NUL, and no client sends such a key.
 //!
 //! Keys are compared decoded, so `"\u006dodel"` is `model` here as it is to every parser.
+//!
+//! Besides those, per provider (P4, decided 26 Nov):
+//!
+//! - **Allow list (S2)**: with one given, a member under any other key is dropped silently and
+//!   counted. Every provider in the table has one.
+//! - **Field limits (S7)**: more than [`TOP_FIELDS_MAX`] top-level members, or more than
+//!   [`FIELDS_MAX`] members in all, refuses the body.
+//! - **Size (O13)**: a body above the provider's limit, as received or as rewritten, is refused as
+//!   too large, so the router retries it on another provider (C4).
+//! - **One choice (S1, W6)**: an `n` other than 1 or null refuses the body; the router refuses it
+//!   first, the proxy is the second line.
 
 use sn46_types::request::{BODY_BYTES_MAX, MAX_DEPTH, OutputLimit, ServingMode};
 use sn46_types::upstream::PrepareError;
@@ -30,6 +41,37 @@ use sn46_types::json::{self, KeyBuf, Member, Members, Scalars, Step};
 
 /// Most keys a provider's remove list may hold.
 pub const REMOVE_KEYS_MAX: usize = 64;
+/// Most keys an allow list may hold.
+pub const ALLOW_KEYS_MAX: usize = 64;
+/// Most top-level members a body may have (S7).
+pub const TOP_FIELDS_MAX: u32 = 256;
+/// Most object members a body may have at every depth together (S7).
+pub const FIELDS_MAX: u32 = 100_000;
+
+/// The standard chat parameters a provider gets (S2), besides the keys the rewrite writes
+/// (`model`, `reasoning`, the output limit, `stream`, `stream_options`) and guards (`messages`,
+/// `n`, `prompt_cache_key`). Not here, so dropped: vendor and gateway switches (`plugins`,
+/// `service_tier`, `web_search_options`, `best_of`, `min_tokens`, `ignore_eos`, ...).
+pub const CHAT_FIELDS: &[&str] = &[
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+    "stop",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "functions",
+    "function_call",
+    "response_format",
+];
 
 sn46_types::static_check!(MAX_DEPTH <= json::DEPTH_BITS, "one bit per level in a u64");
 sn46_types::static_check!(MAX_DEPTH >= 2, "an object with a value in it");
@@ -92,6 +134,10 @@ pub struct RewriteConfig<'a> {
     pub limit_key: LimitKey,
     /// Top-level keys to drop besides [`REASONING_KEYS`].
     pub remove: &'a [&'a str],
+    /// When given (S2), the only other top-level keys kept: see [`CHAT_FIELDS`].
+    pub allow: Option<&'a [&'a str]>,
+    /// The provider's largest body, in bytes (O13); never above `BODY_BYTES_MAX`.
+    pub body_bytes_max: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -104,6 +150,10 @@ pub enum RewriteConfigError {
     ReservedRemoveKey,
     #[error("too many remove keys")]
     TooManyKeys,
+    #[error("an allow key that is empty, too long, or one the rewrite writes, guards or removes")]
+    BadAllowKey,
+    #[error("a body limit of zero or above the router's")]
+    BadBodyLimit,
 }
 
 /// Why a body is not rewritten. Nothing is sent to the provider.
@@ -117,6 +167,10 @@ pub enum RewriteError {
     MissingModel,
     #[error("a key the router reads occurs twice")]
     DuplicateKey,
+    #[error("more members than the field limits allow")]
+    TooManyFields,
+    #[error("an `n` other than 1 or null")]
+    NotOneChoice,
 }
 
 impl From<RewriteError> for PrepareError {
@@ -145,6 +199,8 @@ pub struct Rewritten {
     pub removed: u32,
     /// Members dropped because their key only looks like one we write, remove or guard.
     pub lookalikes_dropped: u32,
+    /// Members dropped because the allow list does not name their key (S2).
+    pub not_allowed: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +212,8 @@ enum Rule {
     /// A guarded key, with its bit in the seen mask.
     Guarded(u8),
     Lookalike,
+    /// Not named by the allow list (S2).
+    NotAllowed,
 }
 
 #[derive(Debug)]
@@ -251,6 +309,9 @@ pub struct Rewrite {
     /// One bit per (first byte, length) of the folded known keys: a key whose bit is not set is
     /// kept without a search. Most keys of a request are.
     filter: u64,
+    /// The allow list (S2), as given.
+    allow: Option<Vec<String>>,
+    body_bytes_max: usize,
 }
 
 impl Rewrite {
@@ -258,8 +319,13 @@ impl Rewrite {
         if !json_plain(config.upstream_model) {
             return Err(RewriteConfigError::UnsafeModelId);
         }
-        if config.remove.len() > REMOVE_KEYS_MAX {
+        if config.remove.len() > REMOVE_KEYS_MAX
+            || config.allow.is_some_and(|allow| allow.len() > ALLOW_KEYS_MAX)
+        {
             return Err(RewriteConfigError::TooManyKeys);
+        }
+        if config.body_bytes_max == 0 || config.body_bytes_max > BODY_BYTES_MAX {
+            return Err(RewriteConfigError::BadBodyLimit);
         }
         let mut known = Vec::new();
         let mut add = |name: &str, rule: Rule| {
@@ -276,9 +342,14 @@ impl Rewrite {
             limit_key: config.limit_key,
             known,
             filter: 0,
+            allow: None,
+            body_bytes_max: config.body_bytes_max,
         };
         for key in config.remove {
             rewrite.add_remove_key(key)?;
+        }
+        if let Some(allow) = config.allow {
+            rewrite.set_allow(allow)?;
         }
         rewrite.filter =
             rewrite.known.iter().fold(0, |bits, known| bits | filter_bit(&known.folded));
@@ -304,8 +375,24 @@ impl Rewrite {
         }
     }
 
+    /// An allowed key is a plain key the rewrite has no rule for: allowing one it writes, guards
+    /// or removes, or a look-alike of one, would be a contradiction.
+    fn set_allow(&mut self, allow: &[&str]) -> Result<(), RewriteConfigError> {
+        for key in allow {
+            let folded = folded(key);
+            let known = self.known.iter().any(|known| known.folded == folded);
+            if !remove_key_ok(key) || known {
+                return Err(RewriteConfigError::BadAllowKey);
+            }
+        }
+        self.allow = Some(allow.iter().map(|key| (*key).to_owned()).collect());
+        Ok(())
+    }
+
     pub fn debug_check(&self) {
         debug_assert!(self.model_member.starts_with(b"\"model\":\""));
+        debug_assert!((1..=BODY_BYTES_MAX).contains(&self.body_bytes_max));
+        debug_assert!(self.allow.as_ref().is_none_or(|allow| allow.len() <= ALLOW_KEYS_MAX));
         debug_assert!(self.known.len() <= REMOVE_KEYS_MAX.saturating_add(16));
         for known in &self.known {
             debug_assert!(self.filter & filter_bit(&known.folded) != 0);
@@ -313,7 +400,19 @@ impl Rewrite {
             debug_assert!(known.name.len() < json::KEY_BYTES_MAX);
             debug_assert!(known.rule != Rule::Keep);
             debug_assert!(known.rule != Rule::Lookalike);
+            debug_assert!(known.rule != Rule::NotAllowed);
         }
+    }
+
+    /// A key that no rule names: kept, unless an allow list leaves it out.
+    #[inline]
+    fn plain_rule(&self, body: &[u8], member: &Member) -> Rule {
+        let Some(allow) = &self.allow else {
+            return Rule::Keep;
+        };
+        let mut decoded: KeyBuf = [0; json::KEY_BYTES_MAX];
+        let name = json::key_name(body, member, &mut decoded);
+        if allow.iter().any(|key| key.as_bytes() == name) { Rule::Keep } else { Rule::NotAllowed }
     }
 
     /// What to do with a top-level member, by its decoded key.
@@ -324,15 +423,15 @@ impl Rewrite {
         let length = match fold(inner, &mut buffer) {
             Folded::Text(length) => length,
             Folded::Control => return Rule::Lookalike,
-            Folded::Unlike => return Rule::Keep,
+            Folded::Unlike => return self.plain_rule(body, member),
         };
         let folded = buffer.get(..length).unwrap_or(&[]);
         if self.filter & filter_bit(folded) == 0 {
-            return Rule::Keep;
+            return self.plain_rule(body, member);
         }
         // A key we know is its own fold-alike, so the search by fold finds exact matches too.
         let Some(twin) = self.known.iter().find(|known| known.folded == folded) else {
-            return Rule::Keep;
+            return self.plain_rule(body, member);
         };
         let mut decoded: KeyBuf = [0; json::KEY_BYTES_MAX];
         let name = json::key_name(body, member, &mut decoded);
@@ -361,7 +460,7 @@ impl Rewrite {
     ) -> Result<Rewritten, RewriteError> {
         self.debug_check();
         out.clear();
-        if body.len() > BODY_BYTES_MAX {
+        if body.len() > self.body_bytes_max {
             return Err(RewriteError::TooLarge);
         }
         if simdutf8::basic::from_utf8(body).is_err() {
@@ -373,6 +472,11 @@ impl Rewrite {
         match result {
             Ok(rewritten) => {
                 self.tail(outgoing, &mut splice);
+                // What the provider reads is ours: the members we wrote count against its limit.
+                if out.len() > self.body_bytes_max {
+                    out.clear();
+                    return Err(RewriteError::TooLarge);
+                }
                 debug_assert!(out.len() <= body.len().saturating_add(self.tail_len_max()));
                 debug_assert!(rewritten.model_members >= 1);
                 Ok(rewritten)
@@ -392,6 +496,8 @@ impl Rewrite {
         let mut rewritten = Rewritten::default();
         let mut guarded_seen: u8 = 0;
         let mut duplicate = false;
+        let mut top_fields: u32 = 0;
+        let mut one_choice = true;
         // Bounded by the body: every member consumes bytes of it.
         loop {
             let member = match members.next().ok_or(RewriteError::Malformed)? {
@@ -402,12 +508,14 @@ impl Rewrite {
             let end = json::skip(body, member.value, MAX_DEPTH.saturating_sub(1))
                 .ok_or(RewriteError::Malformed)?;
             members.keep(end);
+            top_fields = top_fields.saturating_add(1);
             let rule = self.rule_of(body, &member);
             if let Rule::Guarded(bit) = rule {
                 // Not refused here: the rest of the body is still to be validated, and a body
                 // that is not JSON at all is `Malformed` whatever else is wrong with it.
                 duplicate |= guarded_seen & bit != 0;
                 guarded_seen |= bit;
+                one_choice &= bit != N_BIT || is_one_or_null(body, member.value);
             }
             if matches!(rule, Rule::Keep | Rule::Guarded(_)) {
                 splice.keep(member.start, end);
@@ -424,6 +532,7 @@ impl Rewrite {
                     rewritten.forced_dropped = rewritten.forced_dropped.saturating_add(1)
                 }
                 Rule::Remove => rewritten.removed = rewritten.removed.saturating_add(1),
+                Rule::NotAllowed => rewritten.not_allowed = rewritten.not_allowed.saturating_add(1),
                 _ => {
                     rewritten.lookalikes_dropped = rewritten.lookalikes_dropped.saturating_add(1);
                 }
@@ -433,8 +542,14 @@ impl Rewrite {
         if duplicate {
             return Err(RewriteError::DuplicateKey);
         }
+        if top_fields > TOP_FIELDS_MAX || members_in(body) > FIELDS_MAX {
+            return Err(RewriteError::TooManyFields);
+        }
         if rewritten.model_members == 0 {
             return Err(RewriteError::MissingModel);
+        }
+        if !one_choice {
+            return Err(RewriteError::NotOneChoice);
         }
         Ok(rewritten)
     }
@@ -465,6 +580,36 @@ impl Rewrite {
         }
         splice.out.push(b'}');
     }
+}
+
+/// The bit of `n` among the guarded keys: the second (a test checks the list).
+const N_BIT: u8 = 2;
+
+/// Whether the (validated) value at `at` is the number 1 or null: one choice (S1, W6).
+fn is_one_or_null(body: &[u8], at: usize) -> bool {
+    json::null(body, at).is_some() || json::count(body, at) == Some(1)
+}
+
+/// Object members in a strict JSON document: one name separator (`:`) outside strings each.
+fn members_in(body: &[u8]) -> u32 {
+    let (mut count, mut in_string, mut escaped) = (0u32, false, false);
+    for &byte in body {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b':' {
+            count = count.saturating_add(1);
+        }
+    }
+    debug_assert!(!in_string, "a validated document closes its strings");
+    count
 }
 
 /// `value` in decimal, written at the end of `buffer`.
@@ -530,5 +675,14 @@ impl Splice<'_> {
             self.out.push(b',');
         }
         self.first = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn n_bit_is_the_bit_of_n() {
+        assert_eq!(super::GUARDED_KEYS[1], "n");
+        assert_eq!(super::N_BIT, 1 << 1);
     }
 }

@@ -12,6 +12,9 @@
 //!    router reading our output sees the same signal and text lengths per event as we read from the provider.
 //! 6. Against v1 (`relaycore`'s cleaner, plain and with DeepInfra's cost mask), on streams with none of the
 //!    differences written down in `corner-cases-wire.md`: the output bytes are identical.
+//! 7. Cut at a limit (ADR 0005): the output is the same for any chunking, holds at most that many answer events
+//!    (content, tool calls or a refusal; stripped reasoning is none)
+//!    and ends with a finish when it reaches the limit, and every event in it is readable.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use sn46_wire::classify::{Scope, Signal};
@@ -36,11 +39,23 @@ const ID: &str = "chatcmpl-ours";
 const EXPECTED_MODEL: &str = "deepseek-v4.1-flash-1017";
 
 fn pipeline<'a>(chunks: impl IntoIterator<Item = &'a [u8]>, config: CleanConfig<'_>, id: bool) -> (Vec<u8>, String) {
+    pipeline_cut(chunks, config, id, None)
+}
+
+fn pipeline_cut<'a>(
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+    config: CleanConfig<'_>,
+    id: bool,
+    cut: Option<u32>,
+) -> (Vec<u8>, String) {
     let mut cleaner = Cleaner::new(config).unwrap();
     if id {
         cleaner.set_completion_id(ID).unwrap();
     }
     let mut stream = ProxyStream::new(cleaner, EXPECTED_MODEL, EVENT_BYTES_MAX);
+    if let Some(limit) = cut {
+        stream.cut_at(limit);
+    }
     let mut out = Vec::new();
     for chunk in chunks {
         stream.feed(chunk, &mut out).unwrap();
@@ -119,8 +134,9 @@ fuzz_target!(|data: &[u8]| {
     let keep_comments = control[1] & 1 == 1;
     let id = control[1] & 2 == 2;
     let keep_only = (control[1] & 8 == 8).then_some(sn46_wire::clean::OPENAI_FIELDS);
-    let config = CleanConfig { public_model: mine::PUBLIC, strip, keep_only, keep_comments };
-    let rules = Rules { public_model: mine::PUBLIC, completion_id: id.then_some(ID), strip, keep_only };
+    let force_shape = control[1] & 16 == 16;
+    let config = CleanConfig { public_model: mine::PUBLIC, strip, keep_only, keep_comments, force_shape };
+    let rules = Rules { public_model: mine::PUBLIC, completion_id: id.then_some(ID), strip, keep_only, force_shape };
     let (blocks, failed) = split::split(stream, EVENT_BYTES_MAX);
     assert!(!failed);
 
@@ -202,6 +218,26 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(whole, concatenated);
     assert_eq!(pipeline(chunks.iter().copied(), config, id), (whole.clone(), whole_totals));
 
+    // 7. Cut at a limit.
+    let limit = 1 + u32::from(control[2] % 8);
+    let (cut, cut_totals) = pipeline_cut([stream], config, id, Some(limit));
+    assert_eq!(pipeline_cut(chunks.iter().copied(), config, id, Some(limit)), (cut.clone(), cut_totals));
+    let (written, failed) = split::split(&cut, usize::MAX);
+    assert!(!failed);
+    let (mut tokens, mut finishes) = (0, 0);
+    for block in &written {
+        let Some(data) = &block.data else { continue };
+        let read = chunk::read(data);
+        assert!(!read.unreadable, "{}", String::from_utf8_lossy(data));
+        let refusal = sn46_wire::classify::classify(data).refusal_chars;
+        tokens += u32::from(read.visible_chars > 0 || read.tool_calls_bytes > 0 || refusal > 0);
+        finishes += u32::from(read.finished);
+    }
+    assert!(tokens <= limit, "{tokens} answer events past a limit of {limit}");
+    if tokens == limit {
+        assert!(finishes >= 1, "an answer cut at its limit ends with a finish");
+    }
+
     // 3. Our output is clean: cleaning it again changes nothing, and nothing in it is dropped.
     let (again, _) = pipeline([&whole[..]], CleanConfig { keep_comments: true, ..config }, id);
     assert!(!whole.starts_with(&[0xEF, 0xBB, 0xBF]), "the output never starts with a byte-order mark");
@@ -209,7 +245,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(String::from_utf8_lossy(&again), String::from_utf8_lossy(&whole), "cleaning is idempotent");
 
     // 4. v1.
-    if strip.is_empty() && keep_only.is_none() && keep_comments && !id && same_as_v1(stream, &blocks) {
+    if strip.is_empty() && keep_only.is_none() && !force_shape && keep_comments && !id && same_as_v1(stream, &blocks) {
         let old = v1::cleaned_stream([stream], Mask::None, mine::PUBLIC);
         assert_eq!(String::from_utf8_lossy(&whole), String::from_utf8_lossy(&old), "v1's cleaner");
         if blocks.iter().all(cost_same_as_v1) {

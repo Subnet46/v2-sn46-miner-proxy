@@ -15,6 +15,10 @@ pub struct Spec<'a> {
     pub remove: &'a [&'a str],
     pub max_tokens: u32,
     pub stream: bool,
+    /// S2: when given, the only other top-level keys kept.
+    pub allow: Option<&'a [&'a str]>,
+    /// O13: the provider's largest body.
+    pub body_bytes_max: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +27,13 @@ pub enum Refused {
     Malformed,
     MissingModel,
     DuplicateKey,
+    TooManyFields,
+    NotOneChoice,
 }
+
+/// S7.
+pub const TOP_FIELDS_MAX: usize = 256;
+pub const FIELDS_MAX: usize = 100_000;
 
 pub const FORCED: &[&str] = &["reasoning", "max_tokens", "max_completion_tokens", "stream", "stream_options"];
 pub const GUARDED: &[&str] = &["messages", "n", "prompt_cache_key"];
@@ -59,10 +69,19 @@ pub enum Fate {
     Remove,
     Guarded,
     Lookalike,
+    /// Left out by the allow list.
+    NotAllowed,
 }
 
 /// What becomes of a top-level member with this (decoded) key.
-pub fn fate(key: &str, remove: &[&str]) -> Fate {
+pub fn fate(key: &str, remove: &[&str], allow: Option<&[&str]>) -> Fate {
+    match rule(key, remove) {
+        Fate::Keep if allow.is_some_and(|allow| !allow.contains(&key)) => Fate::NotAllowed,
+        fate => fate,
+    }
+}
+
+fn rule(key: &str, remove: &[&str]) -> Fate {
     if key == "model" {
         return Fate::Model;
     }
@@ -104,7 +123,7 @@ pub fn tail(spec: Spec<'_>) -> Vec<Vec<u8>> {
 
 /// The members of the rewritten body, each as its bytes (`"key":value`), in order.
 pub fn rewritten_members(body: &[u8], spec: Spec<'_>) -> Result<Vec<Vec<u8>>, Refused> {
-    if body.len() > BODY_BYTES_MAX {
+    if body.len() > BODY_BYTES_MAX.min(spec.body_bytes_max) {
         return Err(Refused::TooLarge);
     }
     let Some(Node::Obj(entries)) = tree::parse(body, DEPTH_MAX) else { return Err(Refused::Malformed) };
@@ -112,7 +131,7 @@ pub fn rewritten_members(body: &[u8], spec: Spec<'_>) -> Result<Vec<Vec<u8>>, Re
     let mut model = false;
     let mut guarded = Vec::new();
     for entry in &entries {
-        match fate(&entry.key, spec.remove) {
+        match fate(&entry.key, spec.remove, spec.allow) {
             Fate::Keep => members.push(body[entry.key_at..entry.value_end].to_vec()),
             Fate::Guarded => {
                 if guarded.contains(&entry.key) {
@@ -125,14 +144,35 @@ pub fn rewritten_members(body: &[u8], spec: Spec<'_>) -> Result<Vec<Vec<u8>>, Re
                 model = true;
                 members.push(format!(r#""model":"{}""#, spec.upstream_model).into_bytes());
             }
-            Fate::Model | Fate::Forced | Fate::Remove | Fate::Lookalike => {}
+            Fate::Model | Fate::Forced | Fate::Remove | Fate::Lookalike | Fate::NotAllowed => {}
         }
+    }
+    if entries.len() > TOP_FIELDS_MAX || members_in(&Node::Obj(entries.clone())) > FIELDS_MAX {
+        return Err(Refused::TooManyFields);
     }
     if !model {
         return Err(Refused::MissingModel);
     }
+    let n = entries.iter().find(|e| e.key == "n").map(|e| &e.value);
+    if !matches!(n, None | Some(Node::Null)) && n != Some(&Node::Num("1".into())) {
+        return Err(Refused::NotOneChoice);
+    }
     members.extend(tail(spec));
+    // The rewritten body is held to the provider's limit too: `{`, the members, their commas, `}`.
+    let written: usize = members.iter().map(Vec::len).sum::<usize>() + members.len() + 1;
+    if written > spec.body_bytes_max {
+        return Err(Refused::TooLarge);
+    }
     Ok(members)
+}
+
+/// Object members at every depth.
+fn members_in(node: &Node) -> usize {
+    match node {
+        Node::Obj(entries) => entries.len() + entries.iter().map(|e| members_in(&e.value)).sum::<usize>(),
+        Node::Arr(items) => items.iter().map(members_in).sum(),
+        _ => 0,
+    }
 }
 
 /// Parse, edit, serialise.
@@ -176,8 +216,8 @@ pub fn security_flaw(rewritten: &[u8], spec: Spec<'_>) -> Option<String> {
         }
     }
     for entry in entries {
-        let fate = fate(&entry.key, spec.remove);
-        if matches!(fate, Fate::Remove | Fate::Lookalike) {
+        let fate = fate(&entry.key, spec.remove, spec.allow);
+        if matches!(fate, Fate::Remove | Fate::Lookalike | Fate::NotAllowed) {
             return Some(format!("{:?} survived as {fate:?}", entry.key));
         }
         if fate == Fate::Guarded && node.count(&entry.key) != 1 {

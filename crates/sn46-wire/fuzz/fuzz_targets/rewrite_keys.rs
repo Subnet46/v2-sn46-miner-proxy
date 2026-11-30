@@ -6,7 +6,8 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use sn46_types::request::{ChatView, OutputLimit, ServingMode};
-use sn46_wire::rewrite::{LimitKey, Outgoing, ROUTING_KEYS, Rewrite, RewriteConfig, RewriteError};
+use sn46_types::request::BODY_BYTES_MAX;
+use sn46_wire::rewrite::{CHAT_FIELDS, LimitKey, Outgoing, ROUTING_KEYS, Rewrite, RewriteConfig, RewriteError};
 use sn46_wire_reference::body::{self, Refused, Spec};
 
 const UPSTREAM: &str = "deepseek:v4.1@flash-1017";
@@ -64,6 +65,8 @@ fuzz_target!(|data: &[u8]| {
     let stream = control[1] & 1 == 1;
     let remove: &[&str] = if control[1] & 2 == 2 { ROUTING_KEYS } else { &["user", "x-route"] };
     let spaced = control[1] & 4 == 4;
+    // S2: with the allow list, `metadata`, `k`, `s`, `i` and disguised `temperature`s are dropped too.
+    let allow = (control[1] & 8 == 8).then_some(CHAT_FIELDS);
     let max_tokens = (u32::from(control[2]) << 8 | u32::from(control[3])) + 1;
 
     // Each member: a key index, a value index, then one disguise byte per character of the key.
@@ -88,9 +91,9 @@ fuzz_target!(|data: &[u8]| {
     let bytes = text.as_bytes();
 
     let limit: OutputLimit = serde_json::from_str(&format!(r#"{{"tokens":{max_tokens},"defaulted":false}}"#)).unwrap();
-    let rewrite = Rewrite::new(RewriteConfig { upstream_model: UPSTREAM, limit_key, remove }).unwrap();
+    let rewrite = Rewrite::new(RewriteConfig { upstream_model: UPSTREAM, limit_key, remove, allow, body_bytes_max: BODY_BYTES_MAX }).unwrap();
     let outgoing = Outgoing { mode: ServingMode::ThinkingOff, limit, stream };
-    let spec = Spec { upstream_model: UPSTREAM, limit_key, remove, max_tokens, stream };
+    let spec = Spec { upstream_model: UPSTREAM, limit_key, remove, max_tokens, stream, allow, body_bytes_max: BODY_BYTES_MAX };
     let mut out = Vec::new();
     let fast = rewrite.apply(bytes, outgoing, &mut out);
     let slow = body::rewritten_members(bytes, spec);
@@ -99,6 +102,11 @@ fuzz_target!(|data: &[u8]| {
         (Err(RewriteError::MissingModel), Err(Refused::MissingModel)) | (Err(RewriteError::DuplicateKey), Err(Refused::DuplicateKey)) => {
             assert!(out.is_empty());
             assert!(ChatView::parse(bytes).is_err(), "the router accepted a body the proxy refuses");
+            return;
+        }
+        // The router refuses these at admission (S1, S7); the proxy is the second line.
+        (Err(RewriteError::NotOneChoice), Err(Refused::NotOneChoice)) | (Err(RewriteError::TooManyFields), Err(Refused::TooManyFields)) => {
+            assert!(out.is_empty());
             return;
         }
         (Ok(_), Ok(_)) => {}

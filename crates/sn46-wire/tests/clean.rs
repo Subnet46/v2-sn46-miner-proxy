@@ -24,9 +24,14 @@ const VENDOR: &[StripRule] = &[
 ];
 
 fn proxy(strip: &'static [StripRule], keep_comments: bool) -> ProxyStream {
-    let cleaner =
-        Cleaner::new(CleanConfig { public_model: PUBLIC, strip, keep_only: None, keep_comments })
-            .unwrap();
+    let cleaner = Cleaner::new(CleanConfig {
+        public_model: PUBLIC,
+        strip,
+        keep_only: None,
+        keep_comments,
+        force_shape: false,
+    })
+    .unwrap();
     ProxyStream::new(cleaner, UPSTREAM, EVENT_BYTES_MAX)
 }
 
@@ -141,6 +146,7 @@ fn an_allowlist_cuts_whatever_is_not_named() {
         strip: &[],
         keep_only: Some(OPENAI_FIELDS),
         keep_comments: false,
+        force_shape: false,
     };
     let mut proxy = ProxyStream::new(Cleaner::new(config).unwrap(), UPSTREAM, EVENT_BYTES_MAX);
     // Surplus, as recorded, plus a field nobody has seen yet at every level.
@@ -163,6 +169,7 @@ fn an_allowlist_cuts_whatever_is_not_named() {
         strip: NO_ID,
         keep_only: Some(OPENAI_FIELDS),
         keep_comments: false,
+        force_shape: false,
     };
     let mut out = Vec::new();
     ProxyStream::new(Cleaner::new(config).unwrap(), UPSTREAM, EVENT_BYTES_MAX)
@@ -202,6 +209,7 @@ fn the_completion_id_is_ours_once_one_is_set() {
         strip: &[],
         keep_only: None,
         keep_comments: false,
+        force_shape: false,
     })
     .unwrap();
     let mut proxy = ProxyStream::new(cleaner, UPSTREAM, EVENT_BYTES_MAX);
@@ -425,6 +433,7 @@ fn an_oversized_event_fails_the_stream_and_nothing_of_it_is_sent() {
         strip: &[],
         keep_only: None,
         keep_comments: false,
+        force_shape: false,
     })
     .unwrap();
     let mut proxy = ProxyStream::new(cleaner, UPSTREAM, 64);
@@ -581,6 +590,7 @@ fn a_whole_json_body_is_cleaned_the_same_way() {
         strip: VENDOR,
         keep_only: None,
         keep_comments: false,
+        force_shape: false,
     })
     .unwrap();
     let body = "{\n  \"model\": \"up\",\n  \"system_fingerprint\": \"f\",\n  \"choices\": [{\"message\": {\"content\": \"hi\", \"reasoning_details\": []}, \"logprobs\": null}],\n  \"usage\": {\"prompt_tokens\": 1, \"completion_tokens\": 1, \"estimated_cost\": 1e-9}\n}\n";
@@ -603,8 +613,14 @@ fn a_whole_json_body_is_cleaned_the_same_way() {
 #[test]
 fn a_cleaner_cannot_be_built_from_unsafe_settings() {
     let build = |public_model, strip| {
-        Cleaner::new(CleanConfig { public_model, strip, keep_only: None, keep_comments: false })
-            .map(|_| ())
+        Cleaner::new(CleanConfig {
+            public_model,
+            strip,
+            keep_only: None,
+            keep_comments: false,
+            force_shape: false,
+        })
+        .map(|_| ())
     };
     for id in ["", "a\"b", "a\\b", "a\nb", "\u{e9}"] {
         assert_eq!(build(id, &[]), Err(CleanConfigError::UnsafeId), "{id:?}");
@@ -614,4 +630,280 @@ fn a_cleaner_cannot_be_built_from_unsafe_settings() {
     const MANY: &[StripRule] = &[StripRule { scope: Scope::Top, key: "k" }; 33];
     assert_eq!(build(PUBLIC, MANY), Err(CleanConfigError::BadRule));
     assert_eq!(build(PUBLIC, &MANY[..32]), Ok(()));
+}
+
+fn shaped(keep_only: Option<&'static [StripRule]>) -> Cleaner {
+    Cleaner::new(CleanConfig {
+        public_model: PUBLIC,
+        strip: &[],
+        keep_only,
+        keep_comments: false,
+        force_shape: true,
+    })
+    .unwrap()
+}
+
+fn clean_data(cleaner: &mut Cleaner, data: &str) -> String {
+    let stream = format!("data: {data}\n\n");
+    let mut splitter = sn46_wire::sse::Splitter::new(sn46_wire::sse::EVENT_BYTES_MAX);
+    let mut out = Vec::new();
+    splitter
+        .feed(stream.as_bytes(), |event| {
+            cleaner.event(&event, &mut out);
+        })
+        .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn a_forced_shape_writes_our_object_and_finish_reasons() {
+    let mut cleaner = shaped(None);
+    let out = clean_data(
+        &mut cleaner,
+        r#"{"object":"vendor.chunk","choices":[{"delta":{},"finish_reason":"eos"},{"delta":{},"finish_reason":"l\u0065ngth"},{"delta":{},"finish_reason":null}]}"#,
+    );
+    assert_eq!(
+        out,
+        "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"},{\"delta\":{},\"finish_reason\":\"l\\u0065ngth\"},{\"delta\":{},\"finish_reason\":null}]}\n\n",
+        "an escaped allowed reason is allowed; an unknown one is stop; null stays"
+    );
+    let mut document = Vec::new();
+    cleaner.document(
+        br#"{"object":"x","choices":[{"message":{"content":"hi"},"finish_reason":"end_turn"}]}"#,
+        &mut document,
+    );
+    assert_eq!(
+        String::from_utf8(document).unwrap(),
+        r#"{"object":"chat.completion","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#
+    );
+}
+
+#[test]
+fn a_forced_shape_cuts_lookalikes_of_the_keys_we_write() {
+    // W2: without an allow list, a parser that ignores case would read these as ours.
+    let mut cleaner = shaped(None);
+    let out = clean_data(
+        &mut cleaner,
+        r#"{"Model":"leak","MODEL":"leak","i_d":"x","Error":{"m":1},"OBJECT":"x","model":"m","usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+    assert_eq!(
+        out,
+        format!(
+            "data: {{\"model\":\"{PUBLIC}\",\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1}}}}\n\n"
+        )
+    );
+}
+
+#[test]
+fn the_allow_list_reaches_into_usage_details_and_tool_calls() {
+    let mut cleaner = shaped(Some(sn46_wire::clean::OPENAI_FIELDS));
+    let out = clean_data(
+        &mut cleaner,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"f","arguments":"{}"},"x_vendor":"leak"}]}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1,"x_vendor":"leak"}}}"#,
+    );
+    assert!(!out.contains("leak"), "{out}");
+    assert!(out.contains(r#""function":{"name":"f","arguments":"{}"}"#), "{out}");
+    assert!(out.contains(r#""cached_tokens":1"#), "{out}");
+}
+
+fn tokens_stream(tokens: usize, finish_at: Option<usize>) -> String {
+    let mut stream = String::new();
+    for i in 0..tokens {
+        let finish = if Some(i + 1) == finish_at { r#""stop""# } else { "null" };
+        stream.push_str(&format!(
+            "data: {{\"model\":\"{UPSTREAM}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i}\"}},\"finish_reason\":{finish}}}]}}\n\n"
+        ));
+    }
+    stream.push_str(&format!("data: {{\"model\":\"{UPSTREAM}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":{tokens}}}}}\n\n"));
+    stream.push_str("data: [DONE]\n\n");
+    stream
+}
+
+fn cut(stream: &str, limit: u32, id: bool) -> (String, ProxyStream) {
+    let mut proxy = proxy(&[], false);
+    if id {
+        proxy.cleaner_mut().set_completion_id("chatcmpl-ours").unwrap();
+    }
+    proxy.cut_at(limit);
+    let mut out = Vec::new();
+    proxy.feed(stream.as_bytes(), &mut out).unwrap();
+    proxy.finish(&mut out).unwrap();
+    (String::from_utf8(out).unwrap(), proxy)
+}
+
+#[test]
+fn a_floor_above_the_limit_is_cut_at_the_limit() {
+    // Surplus gives 16 tokens for a limit of 3: the customer gets 3 and our own `length`.
+    let (out, proxy) = cut(&tokens_stream(16, Some(16)), 3, true);
+    assert!(out.contains(r#""content":"t2""#) && !out.contains(r#""content":"t3""#), "{out}");
+    let closing = format!(
+        "data: {{\"id\":\"chatcmpl-ours\",\"object\":\"chat.completion.chunk\",\"model\":\"{PUBLIC}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\n\n"
+    );
+    assert_eq!(out.matches(&closing).count(), 1, "{out}");
+    assert!(
+        !out.contains(r#""finish_reason":"stop""#),
+        "the provider's own finish is past the cut"
+    );
+    assert!(out.contains(r#""completion_tokens":16"#), "usage still passes");
+    assert!(out.ends_with("data: [DONE]\n\n"));
+    assert_eq!(proxy.token_events(), 3);
+    assert_eq!(proxy.dropped(Dropped::PastLimit), 13);
+    let totals = proxy.totals();
+    assert_eq!(
+        totals.visible_chars,
+        10 * 2 + 6 * 3,
+        "the tap reads what the provider made: {totals:?}"
+    );
+}
+
+#[test]
+fn an_answer_that_ends_within_the_limit_is_not_cut() {
+    let (out, proxy) = cut(&tokens_stream(2, Some(2)), 3, false);
+    assert!(!out.contains(r#""finish_reason":"length""#), "{out}");
+    assert!(out.contains(r#""finish_reason":"stop""#));
+    assert_eq!((proxy.token_events(), proxy.dropped(Dropped::PastLimit)), (2, 0));
+    // Without a cut nothing changes.
+    let (whole, plain) = run(tokens_stream(16, Some(16)).as_bytes(), &[], false);
+    assert_eq!(plain.token_events(), 16);
+    assert!(!whole.contains(r#""finish_reason":"length""#));
+}
+
+#[test]
+fn a_multi_line_usage_event_past_the_cut_is_written_line_by_line() {
+    // Codex gate pass 8: the joined data keeps its newlines; every line needs its `data:`.
+    let mut stream = String::new();
+    for i in 0..5 {
+        stream.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n"
+        ));
+    }
+    stream.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}],\n");
+    stream.push_str("data: \"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}\n\n");
+    let (out, _) = cut(&stream, 3, false);
+    for line in out.lines().filter(|line| !line.is_empty()) {
+        assert!(line.starts_with("data: "), "a line without its field: {line:?}\n{out}");
+    }
+    let (blocks, failed) = {
+        let mut splitter = sn46_wire::sse::Splitter::new(EVENT_BYTES_MAX);
+        let mut datas = Vec::new();
+        let result = splitter.feed(out.as_bytes(), |event| {
+            datas.push(event.data.map(<[u8]>::to_vec));
+        });
+        (datas, result.is_err())
+    };
+    assert!(!failed);
+    let usage = blocks.iter().flatten().find(|d| String::from_utf8_lossy(d).contains("usage"));
+    let usage: serde_json::Value = serde_json::from_slice(usage.expect("the usage event")).unwrap();
+    assert_eq!(usage["choices"], serde_json::json!([]));
+    assert_eq!(usage["usage"]["completion_tokens"], 6);
+}
+
+#[test]
+fn a_usage_event_past_the_cut_keeps_an_empty_choices_array() {
+    // Codex gate pass 6: an OpenAI usage chunk carries `"choices":[]`, not no choices.
+    let mut stream = String::new();
+    for i in 0..5 {
+        stream.push_str(&format!(
+            "data: {{\"created\":1700000000,\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n"
+        ));
+    }
+    stream.push_str("data: {\"created\":1700000000,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"last\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}\n\n");
+    let (out, _) = cut(&stream, 3, false);
+    let usage_line = out.lines().find(|line| line.contains("completion_tokens")).unwrap();
+    assert!(usage_line.contains(r#""choices":[]"#), "{usage_line}");
+    assert!(!usage_line.contains("last"), "{usage_line}");
+    let data = usage_line.trim_start_matches("data: ");
+    serde_json::from_str::<serde_json::Value>(data).expect("strict JSON");
+}
+
+#[test]
+fn our_length_chunk_carries_the_upstream_created() {
+    // Codex gate pass 6: `created` is a required chunk field; ours takes the provider's.
+    let stream: String = (0..5)
+        .map(|i| format!("data: {{\"created\":1700000123,\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n"))
+        .collect();
+    let (out, _) = cut(&stream, 2, true);
+    let closing = out.lines().find(|line| line.contains(r#""finish_reason":"length""#)).unwrap();
+    assert!(closing.contains(r#""created":1700000123"#), "{closing}");
+    serde_json::from_str::<serde_json::Value>(closing.trim_start_matches("data: ")).expect("JSON");
+}
+
+#[test]
+fn usage_in_an_event_past_the_cut_still_reaches_the_customer() {
+    // Codex gate pass 1: the provider's last event carries tokens, its finish and its usage
+    // together; the tokens and finish are past the cut, the usage is not withheld.
+    let mut stream = String::new();
+    for i in 0..15 {
+        stream.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n"
+        ));
+    }
+    stream.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"last\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":16}}\n\n");
+    let (out, proxy) = cut(&stream, 3, false);
+    assert!(out.contains(r#""completion_tokens":16"#), "{out}");
+    assert!(!out.contains("last") && !out.contains(r#""finish_reason":"stop""#), "{out}");
+    assert_eq!(proxy.token_events(), 3);
+}
+
+#[test]
+fn only_retained_answer_text_counts_toward_the_cut() {
+    // Codex gate pass 3: reasoning the allow list strips is no answer, so it cannot use up the
+    // customer's limit.
+    let mut proxy = ProxyStream::new(
+        Cleaner::new(CleanConfig {
+            public_model: PUBLIC,
+            strip: &[],
+            keep_only: Some(sn46_wire::clean::THINKING_OFF_FIELDS),
+            keep_comments: false,
+            force_shape: true,
+        })
+        .unwrap(),
+        UPSTREAM,
+        EVENT_BYTES_MAX,
+    );
+    proxy.cut_at(1);
+    let stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" more\"}}]}\n\n",
+    );
+    let mut out = Vec::new();
+    proxy.feed(stream.as_bytes(), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(r#""content":"Answer""#), "{out}");
+    assert!(!out.contains(" more") && !out.contains("hmm"), "{out}");
+    assert!(out.contains(r#""finish_reason":"length""#), "{out}");
+    assert_eq!(proxy.token_events(), 1);
+    assert_eq!(proxy.totals().reasoning_chars, 3, "the tap still reads the provider's own bytes");
+}
+
+#[test]
+fn refusal_text_counts_toward_the_cut_and_stops_after_it() {
+    // Codex gate pass 4: a refusal is answer text the customer reads.
+    let mut proxy = proxy(&[], false);
+    proxy.cut_at(1);
+    let stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I can\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"not.\"}}]}\n\n",
+    );
+    let mut out = Vec::new();
+    proxy.feed(stream.as_bytes(), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("I can") && out.contains(r#""finish_reason":"length""#), "{out}");
+    assert!(!out.contains("not."), "{out}");
+    assert_eq!((proxy.token_events(), proxy.dropped(Dropped::PastLimit)), (1, 1));
+}
+
+#[test]
+fn a_cleaner_never_prints_customer_text() {
+    // AGENTS.md: customer text never in Debug. The scratch buffer keeps the last event written
+    // anew (two data lines); its Debug must not show it.
+    let mut proxy = proxy(&[], false);
+    let mut out = Vec::new();
+    proxy
+        .feed(b"data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"secret\"}}]}\n\n", &mut out)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("secret"), "the event went through");
+    let shown = format!("{proxy:?}");
+    assert!(!shown.contains("secret") && !shown.contains("115, 101, 99"), "{shown}");
 }

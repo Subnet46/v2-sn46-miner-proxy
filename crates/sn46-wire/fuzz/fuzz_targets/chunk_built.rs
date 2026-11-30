@@ -146,8 +146,8 @@ fuzz_target!(|data: &[u8]| {
 
     let strip: &'static [StripRule] = &RULES[..(control % 8).min(RULES.len())];
     let keep_only = (control & 8 == 8).then_some(OPENAI_FIELDS);
-    let cleaner = Cleaner::new(CleanConfig { public_model: mine::PUBLIC, strip, keep_only, keep_comments: false }).unwrap();
-    let rules = Rules { public_model: mine::PUBLIC, completion_id: None, strip, keep_only };
+    let cleaner = Cleaner::new(CleanConfig { public_model: mine::PUBLIC, strip, keep_only, keep_comments: false, force_shape: false }).unwrap();
+    let rules = Rules { public_model: mine::PUBLIC, completion_id: None, strip, keep_only, force_shape: false };
     let mut out = Vec::new();
     let (_, emitted) = cleaner.document(bytes, &mut out);
     match cleaned::outcome(bytes, rules) {
