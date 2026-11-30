@@ -893,3 +893,17 @@ fn refusal_text_counts_toward_the_cut_and_stops_after_it() {
     assert!(!out.contains("not."), "{out}");
     assert_eq!((proxy.token_events(), proxy.dropped(Dropped::PastLimit)), (1, 1));
 }
+
+#[test]
+fn a_cleaner_never_prints_customer_text() {
+    // AGENTS.md: customer text never in Debug. The scratch buffer keeps the last event written
+    // anew (two data lines); its Debug must not show it.
+    let mut proxy = proxy(&[], false);
+    let mut out = Vec::new();
+    proxy
+        .feed(b"data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"secret\"}}]}\n\n", &mut out)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("secret"), "the event went through");
+    let shown = format!("{proxy:?}");
+    assert!(!shown.contains("secret") && !shown.contains("115, 101, 99"), "{shown}");
+}

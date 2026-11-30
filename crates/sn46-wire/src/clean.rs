@@ -337,8 +337,8 @@ impl Editor for Writer<'_> {
     }
 }
 
-/// The cleaner of one provider. Holds one scratch buffer, reused: no allocation per event.
-#[derive(Debug)]
+/// The cleaner of one provider. Holds one scratch buffer, reused: no allocation per event. Its
+/// `Debug` shows the scratch buffer's length only: it holds customer text.
 pub struct Cleaner {
     rules: &'static [StripRule],
     keep_only: Option<&'static [StripRule]>,
@@ -357,6 +357,19 @@ pub struct Cleaner {
     /// `"our-completion-id"`, quotes included; empty: the provider's id stays.
     id_value: Vec<u8>,
     scratch: Vec<u8>,
+}
+
+impl std::fmt::Debug for Cleaner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cleaner")
+            .field("rules", &self.rules.len())
+            .field("keep_only", &self.keep_only.map(<[StripRule]>::len))
+            .field("keep_comments", &self.keep_comments)
+            .field("force_shape", &self.force_shape)
+            .field("id_set", &!self.id_value.is_empty())
+            .field("scratch_bytes", &self.scratch.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Cleaner {
