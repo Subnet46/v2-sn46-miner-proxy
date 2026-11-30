@@ -1,0 +1,34 @@
+[package]
+name = "sn46-miner"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "The miner's CLI: register a proxy with the control plane, deregister it, read its status. Signs with the miner's hotkey (sr25519)."
+
+[lints]
+workspace = true
+
+[dependencies]
+# sr25519 from the miner's bittensor hotkey file (ADR 0020 allows it in the miner CLI only).
+subxt-signer = { version = "0.51", default-features = false, features = ["sr25519", "std"] }
+# The async runtime for the HTTP calls.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
+# The control plane's API over HTTPS (http for a local control in tests).
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+webpki-roots = "1"
+http-body-util = "0.1"
+bytes = "1"
+# The wallet file and the API bodies.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
+
+[dev-dependencies]
+# A stand-in control plane for the tests (one that stalls is written byte by byte).
+tokio = { version = "1", features = ["io-util"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "tokio"] }
