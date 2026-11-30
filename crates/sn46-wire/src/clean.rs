@@ -36,10 +36,11 @@ pub struct CleanConfig<'a> {
     /// The id every response `model` member gets.
     pub public_model: &'a str,
     pub strip: &'static [StripRule],
-    /// When given, the only members that pass in the four scopes: every other member of the
-    /// chunk, of `usage`, of a choice and of a delta or message is cut, whatever a provider adds
-    /// tomorrow. (v1's strict decoder for Cheaper Inference and Surplus is such an allowlist.)
-    /// What sits below a kept member passes whole.
+    /// When given, the only members that pass in the six scopes: every other member of the
+    /// chunk, of `usage` and its two details objects, of a choice, of a delta or message and of a
+    /// tool call is cut, whatever a provider adds tomorrow. (v1's strict decoder for Cheaper
+    /// Inference and Surplus is such an allowlist.) What sits below a kept member passes
+    /// whole.
     pub keep_only: Option<&'static [StripRule]>,
     /// Forward blocks that hold nothing but comment lines, as received. `false` drops them: a
     /// provider's comment can name it (`:x-ci-model-ttft-ms=923`). Blocks without data that
@@ -144,6 +145,12 @@ pub const OPENAI_FIELDS: &[StripRule] = &[
     StripRule { scope: Scope::Usage, key: "total_tokens" },
     StripRule { scope: Scope::Usage, key: "prompt_tokens_details" },
     StripRule { scope: Scope::Usage, key: "completion_tokens_details" },
+    StripRule { scope: Scope::UsageDetails, key: "cached_tokens" },
+    StripRule { scope: Scope::UsageDetails, key: "reasoning_tokens" },
+    StripRule { scope: Scope::ToolCall, key: "index" },
+    StripRule { scope: Scope::ToolCall, key: "id" },
+    StripRule { scope: Scope::ToolCall, key: "type" },
+    StripRule { scope: Scope::ToolCall, key: "function" },
 ];
 
 sn46_types::static_check!(

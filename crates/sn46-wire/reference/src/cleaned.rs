@@ -34,10 +34,29 @@ impl Rules<'_> {
             other => other.clone(),
         }
     }
+    /// A delta: its members in the delta scope, and the members of each tool call that is an object.
+    fn delta(&self, value: &Node) -> Node {
+        let Node::Obj(entries) = value else { return value.clone() };
+        self.object(Scope::Delta, entries, |e| match (e.key.as_str(), &e.value) {
+            ("tool_calls", Node::Arr(calls)) => {
+                Node::Arr(calls.iter().map(|call| self.stripped(Scope::ToolCall, call)).collect())
+            }
+            _ => e.value.clone(),
+        })
+    }
+    /// The usage object: its members in the usage scope, and the members of its two details objects.
+    fn usage(&self, value: &Node) -> Node {
+        let Node::Obj(entries) = value else { return value.clone() };
+        self.object(Scope::Usage, entries, |e| match e.key.as_str() {
+            "prompt_tokens_details" | "completion_tokens_details" => self.stripped(Scope::UsageDetails, &e.value),
+            _ => e.value.clone(),
+        })
+    }
     fn choice(&self, choice: &Node) -> Node {
         let Node::Obj(entries) = choice else { return choice.clone() };
         self.object(Scope::Choice, entries, |e| match e.key.as_str() {
-            "delta" | "message" => self.stripped(Scope::Delta, &e.value),
+            "delta" => self.delta(&e.value),
+            "message" => self.stripped(Scope::Delta, &e.value),
             _ => e.value.clone(),
         })
     }
@@ -46,7 +65,7 @@ impl Rules<'_> {
         self.object(Scope::Top, top, |e| match (e.key.as_str(), &e.value) {
             ("model", _) => Node::Str(self.public_model.into()),
             ("id", _) if self.completion_id.is_some() => Node::Str(self.completion_id.unwrap_or_default().into()),
-            ("usage", value) => self.stripped(Scope::Usage, value),
+            ("usage", value) => self.usage(value),
             ("choices", Node::Arr(choices)) => Node::Arr(choices.iter().map(|c| self.choice(c)).collect()),
             (_, value) => value.clone(),
         })

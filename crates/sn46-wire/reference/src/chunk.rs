@@ -136,6 +136,10 @@ fn chunk(top: &[Entry]) -> Result<Read, ()> {
         for choice in choices {
             let Node::Obj(members) = choice else { return Err(()) };
             read.finished |= text(members, "finish_reason")?.is_some();
+            // A message is an object or null, every time it occurs.
+            if members.iter().any(|e| e.key == "message" && !matches!(e.value, Node::Obj(_) | Node::Null)) {
+                return Err(());
+            }
             match once(members, "delta")?.map(|e| &e.value) {
                 None | Some(Node::Null) => {}
                 Some(Node::Obj(d)) => delta(d, &mut read, &mut token)?,
@@ -184,6 +188,9 @@ pub fn v1_leniency(data: &[u8]) -> Option<&'static str> {
     if json_trimmed(data) != data.trim_ascii() {
         return Some("a form feed around the data, which v1 trims and JSON does not read");
     }
+    if message_not_an_object(data) {
+        return Some("a message that is neither object nor null, which v1 skips");
+    }
     let trimmed = data.trim_ascii();
     let Ok(text) = std::str::from_utf8(trimmed) else { return Some("invalid UTF-8 in a skipped string") };
     let depth = text.bytes().fold((0i64, 0i64), |(now, max), b| match b {
@@ -224,4 +231,13 @@ fn json_trimmed(data: &[u8]) -> &[u8] {
     let start = data.iter().position(|b| !json_space(b)).unwrap_or(data.len());
     let end = data.iter().rposition(|b| !json_space(b)).map_or(start, |at| at + 1);
     &data[start..end]
+}
+
+/// Whether some choice holds a `message` that is neither an object nor null (v1's serde skips the value).
+fn message_not_an_object(data: &[u8]) -> bool {
+    let Some(Node::Obj(top)) = tree::parse(json_trimmed(data), DEPTH_MAX) else { return false };
+    top.iter().filter(|e| e.key == "choices").filter_map(|e| match &e.value {
+        Node::Arr(choices) => Some(choices),
+        _ => None,
+    }).flatten().filter_map(|choice| choice.entries()).flatten().any(|e| e.key == "message" && !matches!(e.value, Node::Obj(_) | Node::Null))
 }
