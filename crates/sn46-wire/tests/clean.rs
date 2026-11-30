@@ -24,9 +24,14 @@ const VENDOR: &[StripRule] = &[
 ];
 
 fn proxy(strip: &'static [StripRule], keep_comments: bool) -> ProxyStream {
-    let cleaner =
-        Cleaner::new(CleanConfig { public_model: PUBLIC, strip, keep_only: None, keep_comments })
-            .unwrap();
+    let cleaner = Cleaner::new(CleanConfig {
+        public_model: PUBLIC,
+        strip,
+        keep_only: None,
+        keep_comments,
+        force_shape: false,
+    })
+    .unwrap();
     ProxyStream::new(cleaner, UPSTREAM, EVENT_BYTES_MAX)
 }
 
@@ -141,6 +146,7 @@ fn an_allowlist_cuts_whatever_is_not_named() {
         strip: &[],
         keep_only: Some(OPENAI_FIELDS),
         keep_comments: false,
+        force_shape: false,
     };
     let mut proxy = ProxyStream::new(Cleaner::new(config).unwrap(), UPSTREAM, EVENT_BYTES_MAX);
     // Surplus, as recorded, plus a field nobody has seen yet at every level.
@@ -163,6 +169,7 @@ fn an_allowlist_cuts_whatever_is_not_named() {
         strip: NO_ID,
         keep_only: Some(OPENAI_FIELDS),
         keep_comments: false,
+        force_shape: false,
     };
     let mut out = Vec::new();
     ProxyStream::new(Cleaner::new(config).unwrap(), UPSTREAM, EVENT_BYTES_MAX)
@@ -202,6 +209,7 @@ fn the_completion_id_is_ours_once_one_is_set() {
         strip: &[],
         keep_only: None,
         keep_comments: false,
+        force_shape: false,
     })
     .unwrap();
     let mut proxy = ProxyStream::new(cleaner, UPSTREAM, EVENT_BYTES_MAX);
@@ -425,6 +433,7 @@ fn an_oversized_event_fails_the_stream_and_nothing_of_it_is_sent() {
         strip: &[],
         keep_only: None,
         keep_comments: false,
+        force_shape: false,
     })
     .unwrap();
     let mut proxy = ProxyStream::new(cleaner, UPSTREAM, 64);
@@ -581,6 +590,7 @@ fn a_whole_json_body_is_cleaned_the_same_way() {
         strip: VENDOR,
         keep_only: None,
         keep_comments: false,
+        force_shape: false,
     })
     .unwrap();
     let body = "{\n  \"model\": \"up\",\n  \"system_fingerprint\": \"f\",\n  \"choices\": [{\"message\": {\"content\": \"hi\", \"reasoning_details\": []}, \"logprobs\": null}],\n  \"usage\": {\"prompt_tokens\": 1, \"completion_tokens\": 1, \"estimated_cost\": 1e-9}\n}\n";
@@ -603,8 +613,14 @@ fn a_whole_json_body_is_cleaned_the_same_way() {
 #[test]
 fn a_cleaner_cannot_be_built_from_unsafe_settings() {
     let build = |public_model, strip| {
-        Cleaner::new(CleanConfig { public_model, strip, keep_only: None, keep_comments: false })
-            .map(|_| ())
+        Cleaner::new(CleanConfig {
+            public_model,
+            strip,
+            keep_only: None,
+            keep_comments: false,
+            force_shape: false,
+        })
+        .map(|_| ())
     };
     for id in ["", "a\"b", "a\\b", "a\nb", "\u{e9}"] {
         assert_eq!(build(id, &[]), Err(CleanConfigError::UnsafeId), "{id:?}");
@@ -614,4 +630,78 @@ fn a_cleaner_cannot_be_built_from_unsafe_settings() {
     const MANY: &[StripRule] = &[StripRule { scope: Scope::Top, key: "k" }; 33];
     assert_eq!(build(PUBLIC, MANY), Err(CleanConfigError::BadRule));
     assert_eq!(build(PUBLIC, &MANY[..32]), Ok(()));
+}
+
+fn shaped(keep_only: Option<&'static [StripRule]>) -> Cleaner {
+    Cleaner::new(CleanConfig {
+        public_model: PUBLIC,
+        strip: &[],
+        keep_only,
+        keep_comments: false,
+        force_shape: true,
+    })
+    .unwrap()
+}
+
+fn clean_data(cleaner: &mut Cleaner, data: &str) -> String {
+    let stream = format!("data: {data}\n\n");
+    let mut splitter = sn46_wire::sse::Splitter::new(sn46_wire::sse::EVENT_BYTES_MAX);
+    let mut out = Vec::new();
+    splitter
+        .feed(stream.as_bytes(), |event| {
+            cleaner.event(&event, &mut out);
+        })
+        .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn a_forced_shape_writes_our_object_and_finish_reasons() {
+    let mut cleaner = shaped(None);
+    let out = clean_data(
+        &mut cleaner,
+        r#"{"object":"vendor.chunk","choices":[{"delta":{},"finish_reason":"eos"},{"delta":{},"finish_reason":"l\u0065ngth"},{"delta":{},"finish_reason":null}]}"#,
+    );
+    assert_eq!(
+        out,
+        "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"},{\"delta\":{},\"finish_reason\":\"l\\u0065ngth\"},{\"delta\":{},\"finish_reason\":null}]}\n\n",
+        "an escaped allowed reason is allowed; an unknown one is stop; null stays"
+    );
+    let mut document = Vec::new();
+    cleaner.document(
+        br#"{"object":"x","choices":[{"message":{"content":"hi"},"finish_reason":"end_turn"}]}"#,
+        &mut document,
+    );
+    assert_eq!(
+        String::from_utf8(document).unwrap(),
+        r#"{"object":"chat.completion","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#
+    );
+}
+
+#[test]
+fn a_forced_shape_cuts_lookalikes_of_the_keys_we_write() {
+    // W2: without an allow list, a parser that ignores case would read these as ours.
+    let mut cleaner = shaped(None);
+    let out = clean_data(
+        &mut cleaner,
+        r#"{"Model":"leak","MODEL":"leak","i_d":"x","Error":{"m":1},"OBJECT":"x","model":"m","usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+    assert_eq!(
+        out,
+        format!(
+            "data: {{\"model\":\"{PUBLIC}\",\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1}}}}\n\n"
+        )
+    );
+}
+
+#[test]
+fn the_allow_list_reaches_into_usage_details_and_tool_calls() {
+    let mut cleaner = shaped(Some(sn46_wire::clean::OPENAI_FIELDS));
+    let out = clean_data(
+        &mut cleaner,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"f","arguments":"{}"},"x_vendor":"leak"}]}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1,"x_vendor":"leak"}}}"#,
+    );
+    assert!(!out.contains("leak"), "{out}");
+    assert!(out.contains(r#""function":{"name":"f","arguments":"{}"}"#), "{out}");
+    assert!(out.contains(r#""cached_tokens":1"#), "{out}");
 }

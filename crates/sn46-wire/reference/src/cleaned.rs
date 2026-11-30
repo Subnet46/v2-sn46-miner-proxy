@@ -1,7 +1,7 @@
 //! The response cleaner as a tree edit: what a customer's parser must see of a provider's event.
 
 use sn46_wire::classify::{Scope, Signal};
-use sn46_wire::clean::StripRule;
+use sn46_wire::clean::{FINISH_REASONS, StripRule};
 
 use crate::chunk;
 use crate::tree::{self, Entry, Node};
@@ -12,12 +12,26 @@ pub struct Rules<'a> {
     pub completion_id: Option<&'a str>,
     pub strip: &'a [StripRule],
     pub keep_only: Option<&'a [StripRule]>,
+    /// `object` written, finish reasons allow-listed, look-alikes of the top-level keys cut.
+    pub force_shape: bool,
+}
+
+/// A top-level key that reads as `model`, `id`, `error` or `object` once case and ASCII punctuation are
+/// ignored, without being it. Written apart from the fast code.
+fn shape_lookalike(key: &str) -> bool {
+    let shapes = ["model", "id", "error", "object"];
+    if shapes.contains(&key) {
+        return false;
+    }
+    let folded: Vec<u8> = key.bytes().filter(|b| !b.is_ascii_punctuation()).map(|b| b.to_ascii_lowercase()).collect();
+    shapes.iter().any(|shape| folded == shape.as_bytes())
 }
 
 impl Rules<'_> {
     fn strips(&self, scope: Scope, key: &str) -> bool {
         let listed = |rules: &[StripRule]| rules.iter().any(|rule| rule.scope == scope && rule.key == key);
-        listed(self.strip) || self.keep_only.is_some_and(|kept| !listed(kept))
+        let lookalike = self.force_shape && scope == Scope::Top && shape_lookalike(key);
+        listed(self.strip) || lookalike || self.keep_only.is_some_and(|kept| !listed(kept))
     }
     fn object(&self, scope: Scope, entries: &[Entry], edit: impl Fn(&Entry) -> Node) -> Node {
         Node::Obj(
@@ -54,10 +68,13 @@ impl Rules<'_> {
     }
     fn choice(&self, choice: &Node) -> Node {
         let Node::Obj(entries) = choice else { return choice.clone() };
-        self.object(Scope::Choice, entries, |e| match e.key.as_str() {
-            "delta" => self.delta(&e.value),
-            "message" => self.stripped(Scope::Delta, &e.value),
-            _ => e.value.clone(),
+        self.object(Scope::Choice, entries, |e| match (e.key.as_str(), &e.value) {
+            ("delta", value) => self.delta(value),
+            ("message", value) => self.stripped(Scope::Delta, value),
+            ("finish_reason", Node::Str(reason)) if self.force_shape && !FINISH_REASONS.contains(&reason.as_str()) => {
+                Node::Str("stop".into())
+            }
+            (_, value) => value.clone(),
         })
     }
     /// The chunk a customer gets.
@@ -66,6 +83,7 @@ impl Rules<'_> {
             ("model", _) => Node::Str(self.public_model.into()),
             ("id", _) if self.completion_id.is_some() => Node::Str(self.completion_id.unwrap_or_default().into()),
             ("usage", value) => self.usage(value),
+            ("object", _) if self.force_shape => Node::Str("chat.completion.chunk".into()),
             ("choices", Node::Arr(choices)) => Node::Arr(choices.iter().map(|c| self.choice(c)).collect()),
             (_, value) => value.clone(),
         })

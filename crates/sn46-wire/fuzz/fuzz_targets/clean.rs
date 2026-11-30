@@ -119,8 +119,9 @@ fuzz_target!(|data: &[u8]| {
     let keep_comments = control[1] & 1 == 1;
     let id = control[1] & 2 == 2;
     let keep_only = (control[1] & 8 == 8).then_some(sn46_wire::clean::OPENAI_FIELDS);
-    let config = CleanConfig { public_model: mine::PUBLIC, strip, keep_only, keep_comments };
-    let rules = Rules { public_model: mine::PUBLIC, completion_id: id.then_some(ID), strip, keep_only };
+    let force_shape = control[1] & 16 == 16;
+    let config = CleanConfig { public_model: mine::PUBLIC, strip, keep_only, keep_comments, force_shape };
+    let rules = Rules { public_model: mine::PUBLIC, completion_id: id.then_some(ID), strip, keep_only, force_shape };
     let (blocks, failed) = split::split(stream, EVENT_BYTES_MAX);
     assert!(!failed);
 
@@ -209,7 +210,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(String::from_utf8_lossy(&again), String::from_utf8_lossy(&whole), "cleaning is idempotent");
 
     // 4. v1.
-    if strip.is_empty() && keep_only.is_none() && keep_comments && !id && same_as_v1(stream, &blocks) {
+    if strip.is_empty() && keep_only.is_none() && !force_shape && keep_comments && !id && same_as_v1(stream, &blocks) {
         let old = v1::cleaned_stream([stream], Mask::None, mine::PUBLIC);
         assert_eq!(String::from_utf8_lossy(&whole), String::from_utf8_lossy(&old), "v1's cleaner");
         if blocks.iter().all(cost_same_as_v1) {

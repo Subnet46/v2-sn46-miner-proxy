@@ -7,6 +7,12 @@
 //! v1's cleaner is a regex over the line (experiment M3), which rewrites `"model":"..."` at any
 //! depth and misses `"\u006dodel"`.
 //!
+//! With `force_shape` (every provider in the table has it, overnight review W2 and W3) the
+//! cleaner also writes the shape a customer's parser expects: `object` is ours
+//! (`chat.completion.chunk`, or `chat.completion` for a whole document), a finish reason outside
+//! [`FINISH_REASONS`] becomes `stop`, and a top-level key that only looks like `model`, `id`,
+//! `error` or `object` (`Model`, `ID`, `e_rror`) is cut, whatever the allow list says.
+//!
 //! What cannot be read cannot be cleaned, so it is not forwarded: an event whose data is not a
 //! strict JSON object is dropped, and an event carrying a provider `error` is withheld for the
 //! caller to replace with its own (`sn46_types::error`).
@@ -22,6 +28,19 @@ pub const STRIP_RULES_MAX: usize = 32;
 pub const ID_BYTES_MAX: usize = 128;
 
 sn46_types::static_check!(ID_BYTES_MAX <= u8::MAX as usize, "an id length fits a byte");
+
+/// The finish reasons a customer may read (W3). Any other becomes `stop`: a provider's own word
+/// for it (`eos`, `end_turn`, `abort`) can name the provider.
+pub const FINISH_REASONS: &[&str] =
+    &["stop", "length", "tool_calls", "content_filter", "function_call"];
+/// The `object` of a streamed chunk.
+const OBJECT_CHUNK: &[u8] = b"\"chat.completion.chunk\"";
+/// The `object` of a whole answer.
+const OBJECT_DOCUMENT: &[u8] = b"\"chat.completion\"";
+/// What an unknown finish reason becomes.
+const FINISH_OTHER: &[u8] = b"\"stop\"";
+/// Top-level keys whose look-alikes are cut when the shape is forced.
+const SHAPE_KEYS: &[&str] = &["model", "id", "error", "object"];
 
 /// One vendor field to cut: the member `key` of every object in `scope`, whatever its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +66,9 @@ pub struct CleanConfig<'a> {
     /// hold any other line (`id:`, `retry:`, an unknown field) are always dropped, and so is a
     /// comment with a byte outside printable ASCII: see [`comment_block_plain`].
     pub keep_comments: bool,
+    /// Write the shape a customer's parser expects: `object`, the finish reasons, no look-alikes
+    /// of the top-level keys we write (W2, W3).
+    pub force_shape: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -139,6 +161,8 @@ pub const OPENAI_FIELDS: &[StripRule] = &[
     StripRule { scope: Scope::Delta, key: "content" },
     StripRule { scope: Scope::Delta, key: "reasoning_content" },
     StripRule { scope: Scope::Delta, key: "tool_calls" },
+    // The legacy single call: requests may still send `functions` (Codex gate pass 7).
+    StripRule { scope: Scope::Delta, key: "function_call" },
     StripRule { scope: Scope::Delta, key: "refusal" },
     StripRule { scope: Scope::Usage, key: "prompt_tokens" },
     StripRule { scope: Scope::Usage, key: "completion_tokens" },
@@ -158,8 +182,66 @@ sn46_types::static_check!(
     "the stock allowlist is a valid one"
 );
 
+/// The response allow list for thinking off (ADR 0005), the one every provider in the table
+/// gets: [`OPENAI_FIELDS`] less `reasoning_content`. `reasoning` is in neither. A provider that
+/// sends reasoning text anyway never gets it to a customer.
+pub const THINKING_OFF_FIELDS: &[StripRule] = &[
+    StripRule { scope: Scope::Top, key: "id" },
+    StripRule { scope: Scope::Top, key: "object" },
+    StripRule { scope: Scope::Top, key: "created" },
+    StripRule { scope: Scope::Top, key: "model" },
+    StripRule { scope: Scope::Top, key: "choices" },
+    StripRule { scope: Scope::Top, key: "usage" },
+    StripRule { scope: Scope::Top, key: "error" },
+    StripRule { scope: Scope::Choice, key: "index" },
+    StripRule { scope: Scope::Choice, key: "delta" },
+    StripRule { scope: Scope::Choice, key: "message" },
+    StripRule { scope: Scope::Choice, key: "finish_reason" },
+    StripRule { scope: Scope::Delta, key: "role" },
+    StripRule { scope: Scope::Delta, key: "content" },
+    StripRule { scope: Scope::Delta, key: "tool_calls" },
+    // The legacy single call: requests may still send `functions` (Codex gate pass 7).
+    StripRule { scope: Scope::Delta, key: "function_call" },
+    StripRule { scope: Scope::Delta, key: "refusal" },
+    StripRule { scope: Scope::Usage, key: "prompt_tokens" },
+    StripRule { scope: Scope::Usage, key: "completion_tokens" },
+    StripRule { scope: Scope::Usage, key: "total_tokens" },
+    StripRule { scope: Scope::Usage, key: "prompt_tokens_details" },
+    StripRule { scope: Scope::Usage, key: "completion_tokens_details" },
+    StripRule { scope: Scope::UsageDetails, key: "cached_tokens" },
+    StripRule { scope: Scope::UsageDetails, key: "reasoning_tokens" },
+    StripRule { scope: Scope::ToolCall, key: "index" },
+    StripRule { scope: Scope::ToolCall, key: "id" },
+    StripRule { scope: Scope::ToolCall, key: "type" },
+    StripRule { scope: Scope::ToolCall, key: "function" },
+];
+
 fn listed(rules: &[StripRule], scope: Scope, key: &[u8]) -> bool {
     rules.iter().any(|rule| rule.scope == scope && rule.key.as_bytes() == key)
+}
+
+/// Whether the (decoded) top-level key reads as one of [`SHAPE_KEYS`] to a parser that ignores
+/// case and ASCII punctuation, without being it.
+fn shape_lookalike(key: &[u8]) -> bool {
+    if SHAPE_KEYS.iter().any(|shape| shape.as_bytes() == key) {
+        return false;
+    }
+    SHAPE_KEYS.iter().any(|shape| {
+        let mut letters = key.iter().filter(|byte| !byte.is_ascii_punctuation());
+        let same = shape
+            .bytes()
+            .all(|want| letters.next().is_some_and(|got| got.to_ascii_lowercase() == want));
+        same && letters.next().is_none()
+    })
+}
+
+/// Whether the JSON string token `quoted` (quotes included) decodes to an allowed finish reason.
+fn allowed_reason(quoted: &[u8]) -> bool {
+    let inner = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or(&[]);
+    let escaped = inner.contains(&b'\\');
+    FINISH_REASONS
+        .iter()
+        .any(|reason| sn46_types::json::text_equals(inner, escaped, reason.as_bytes()))
 }
 
 /// Copies the source to the output, leaving out or replacing the ranges the walker reports.
@@ -168,6 +250,8 @@ struct Writer<'a> {
     keep_only: Option<&'static [StripRule]>,
     model_value: &'a [u8],
     id_value: &'a [u8],
+    /// The `object` value to write, or empty: the shape is not forced.
+    object_value: &'a [u8],
     source: &'a [u8],
     /// Where the walked data starts in `source`.
     base: usize,
@@ -199,6 +283,9 @@ impl Editor for Writer<'_> {
         if listed(self.rules, scope, key) {
             return true;
         }
+        if !self.object_value.is_empty() && scope == Scope::Top && shape_lookalike(key) {
+            return true;
+        }
         self.keep_only.is_some_and(|kept| !listed(kept, scope, key))
     }
     fn model(&mut self, value: Range<usize>) {
@@ -214,6 +301,22 @@ impl Editor for Writer<'_> {
     fn cut(&mut self, span: Range<usize>) {
         self.replace(span, &[]);
     }
+    fn object(&mut self, value: Range<usize>) {
+        if !self.object_value.is_empty() {
+            let with = self.object_value;
+            self.replace(value, with);
+        }
+    }
+    fn finish_reason(&mut self, value: Range<usize>) {
+        if self.object_value.is_empty() {
+            return;
+        }
+        let start = self.base.saturating_add(value.start);
+        let end = self.base.saturating_add(value.end);
+        if !allowed_reason(self.source.get(start..end).unwrap_or(&[])) {
+            self.replace(value, FINISH_OTHER);
+        }
+    }
 }
 
 /// The cleaner of one provider. Holds one scratch buffer, reused: no allocation per event.
@@ -222,6 +325,7 @@ pub struct Cleaner {
     rules: &'static [StripRule],
     keep_only: Option<&'static [StripRule]>,
     keep_comments: bool,
+    force_shape: bool,
     /// `"public-id"`, quotes included.
     model_value: Vec<u8>,
     /// `"our-completion-id"`, quotes included; empty: the provider's id stays.
@@ -249,6 +353,7 @@ impl Cleaner {
             rules: config.strip,
             keep_only: config.keep_only,
             keep_comments: config.keep_comments,
+            force_shape: config.force_shape,
             model_value,
             id_value: Vec::new(),
             scratch: Vec::new(),
@@ -287,6 +392,7 @@ impl Cleaner {
         &self,
         source: &'d [u8],
         data: Range<usize>,
+        object: &[u8],
         out: &mut Vec<u8>,
     ) -> (Verdict<'d>, Emitted) {
         let text = source.get(data.clone()).unwrap_or(&[]);
@@ -297,6 +403,7 @@ impl Cleaner {
             keep_only: self.keep_only,
             model_value: &self.model_value,
             id_value: &self.id_value,
+            object_value: if self.force_shape { object } else { &[] },
             source,
             base: data.start.saturating_add(lead),
             done: 0,
@@ -342,13 +449,13 @@ impl Cleaner {
         if let (true, 0, Some(span)) = (single_line, event.lines.fields, event.data_span.clone()) {
             // The data cannot hold a CR (it would have ended the line), so only the line ends can.
             if !has_bare_cr(event.raw.get(span.end..).unwrap_or(&[])) {
-                return self.splice(event.raw, span, out);
+                return self.splice(event.raw, span, OBJECT_CHUNK, out);
             }
         }
         // The cleaned data goes through the scratch buffer, then out line by line.
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
-        let (verdict, emitted) = self.splice(data, 0..data.len(), &mut scratch);
+        let (verdict, emitted) = self.splice(data, 0..data.len(), OBJECT_CHUNK, &mut scratch);
         if emitted == Emitted::Forwarded {
             for line in scratch.trim_ascii().split(|&byte| byte == b'\n') {
                 out.extend_from_slice(b"data: ");
@@ -364,7 +471,7 @@ impl Cleaner {
     /// Cleans a whole JSON body (a non-streaming answer), appending it to `out`.
     pub fn document<'d>(&self, body: &'d [u8], out: &mut Vec<u8>) -> (Verdict<'d>, Emitted) {
         self.debug_check();
-        let (verdict, emitted) = self.splice(body, 0..body.len(), out);
+        let (verdict, emitted) = self.splice(body, 0..body.len(), OBJECT_DOCUMENT, out);
         debug_assert!(emitted != Emitted::Dropped(Dropped::NoData));
         (verdict, emitted)
     }

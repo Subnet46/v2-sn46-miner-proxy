@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 use sn46_types::ids::Provider;
-use sn46_wire::clean::{OPENAI_FIELDS, StripRule};
+use sn46_wire::clean::{StripRule, THINKING_OFF_FIELDS};
 use sn46_wire::rewrite::{CHAT_FIELDS, LimitKey, ROUTING_KEYS};
 
 /// One mebibyte.
@@ -65,7 +65,8 @@ pub struct Entry {
     pub remove: &'static [&'static str],
     /// The request allow list (S2): the only other top-level keys the provider gets.
     pub request_allow: &'static [&'static str],
-    /// The response allow list (S3): the only members that reach a customer.
+    /// The response allow list (S3): the only members that reach a customer. Thinking is off
+    /// (ADR 0005), so it never names `reasoning_content` or `reasoning`.
     pub keep_only: &'static [StripRule],
     /// In-flight requests a new key group starts with: the parallel streams the check saw it
     /// carry. A lower bound; the proxy learns the rest.
@@ -95,7 +96,7 @@ const DEEPINFRA: Entry = Entry {
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
     request_allow: CHAT_FIELDS,
-    keep_only: OPENAI_FIELDS,
+    keep_only: THINKING_OFF_FIELDS,
     capacity_start: 32,
     // Its documented limit: 200 in flight per model per account.
     capacity_max: 200,
@@ -114,7 +115,7 @@ const SURPLUS: Entry = Entry {
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
     request_allow: CHAT_FIELDS,
-    keep_only: OPENAI_FIELDS,
+    keep_only: THINKING_OFF_FIELDS,
     capacity_start: 32,
     capacity_max: CAPACITY_CEILING,
 };
@@ -131,7 +132,7 @@ const OPENSCALE: Entry = Entry {
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
     request_allow: CHAT_FIELDS,
-    keep_only: OPENAI_FIELDS,
+    keep_only: THINKING_OFF_FIELDS,
     // 14 of 16 parallel streams succeeded: 4 is the level it carried whole.
     capacity_start: 4,
     capacity_max: CAPACITY_CEILING,
@@ -149,7 +150,7 @@ const ENGY: Entry = Entry {
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
     request_allow: CHAT_FIELDS,
-    keep_only: OPENAI_FIELDS,
+    keep_only: THINKING_OFF_FIELDS,
     capacity_start: 32,
     capacity_max: CAPACITY_CEILING,
 };
@@ -169,7 +170,7 @@ const FAKE: Entry = Entry {
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
     request_allow: CHAT_FIELDS,
-    keep_only: OPENAI_FIELDS,
+    keep_only: THINKING_OFF_FIELDS,
     capacity_start: 64,
     capacity_max: CAPACITY_CEILING,
 };
@@ -220,6 +221,11 @@ impl Entry {
         debug_assert!(self.body_bytes_max <= CHECKED_BODY_BYTES_MAX);
         debug_assert!(self.output_floor >= 1);
         debug_assert!(!self.keep_only.is_empty(), "S3: every provider has a response allow list");
+        debug_assert!(
+            self.keep_only.iter().all(|rule| !rule.key.starts_with("reasoning")
+                || rule.scope != sn46_wire::classify::Scope::Delta),
+            "ADR 0005: no reasoning text reaches a customer"
+        );
         debug_assert!(
             !self.request_allow.is_empty(),
             "S2: every provider has a request allow list"

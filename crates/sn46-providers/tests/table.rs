@@ -85,6 +85,7 @@ fn every_entry_holds_the_rules_and_builds_a_rewrite_and_a_cleaner() {
             strip: &[],
             keep_only: Some(entry.keep_only),
             keep_comments: false,
+            force_shape: true,
         })
         .unwrap_or_else(|e| panic!("{:?}: {e}", entry.provider));
     }
@@ -95,5 +96,71 @@ fn no_entry_names_a_host_outside_https() {
     for entry in whitelisted() {
         let host = entry.url.trim_start_matches("https://").split('/').next().unwrap();
         assert!(!host.is_empty() && !host.contains(':') && !host.contains('@'), "{host}");
+    }
+}
+
+#[test]
+fn no_entry_lets_reasoning_text_reach_a_customer() {
+    // Codex gate pass 2, ADR 0005: with thinking off, `reasoning_content` and `reasoning` are
+    // dropped even when a provider sends them.
+    let event = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\",\"reasoning_content\":\"Let me think\",\"reasoning\":\"Let me think\"}}]}\n\n";
+    for entry in whitelisted() {
+        let mut cleaner = Cleaner::new(CleanConfig {
+            public_model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            strip: &[],
+            keep_only: Some(entry.keep_only),
+            keep_comments: false,
+            force_shape: true,
+        })
+        .unwrap();
+        let mut splitter = sn46_wire::sse::Splitter::new(sn46_wire::sse::EVENT_BYTES_MAX);
+        let mut out = Vec::new();
+        splitter
+            .feed(event.as_bytes(), |e| {
+                cleaner.event(&e, &mut out);
+            })
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(r#""content":"ok""#), "{:?}: {out}", entry.provider);
+        assert!(!out.contains("Let me think"), "{:?} forwards reasoning: {out}", entry.provider);
+    }
+}
+
+#[test]
+fn the_thinking_off_list_is_the_openai_list_less_reasoning() {
+    use sn46_wire::clean::{OPENAI_FIELDS, StripRule, THINKING_OFF_FIELDS};
+    let less: Vec<StripRule> =
+        OPENAI_FIELDS.iter().copied().filter(|rule| rule.key != "reasoning_content").collect();
+    assert_eq!(THINKING_OFF_FIELDS, less.as_slice());
+    assert!(THINKING_OFF_FIELDS.iter().all(|rule| rule.key != "reasoning"));
+}
+
+#[test]
+fn a_legacy_function_call_answer_reaches_the_customer() {
+    // Codex gate pass 7: requests forward `functions` and `function_call`, so the answer's
+    // `function_call` must pass every provider's response list.
+    let event = "data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"name\":\"get\",\"arguments\":\"{}\"}},\"finish_reason\":\"function_call\"}]}\n\n";
+    for entry in whitelisted() {
+        let mut cleaner = Cleaner::new(CleanConfig {
+            public_model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            strip: &[],
+            keep_only: Some(entry.keep_only),
+            keep_comments: false,
+            force_shape: true,
+        })
+        .unwrap();
+        let mut splitter = sn46_wire::sse::Splitter::new(sn46_wire::sse::EVENT_BYTES_MAX);
+        let mut out = Vec::new();
+        splitter
+            .feed(event.as_bytes(), |e| {
+                cleaner.event(&e, &mut out);
+            })
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(r#""function_call":{"name":"get","arguments":"{}"}"#),
+            "{:?}: {out}",
+            entry.provider
+        );
     }
 }

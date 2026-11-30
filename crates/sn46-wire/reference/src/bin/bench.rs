@@ -156,7 +156,7 @@ fn streams() {
         });
         let mut out = Vec::with_capacity(4096);
         let mut pipeline = |strip: &'static [StripRule]| {
-            let cleaner = Cleaner::new(CleanConfig { public_model: PUBLIC, strip, keep_only: None, keep_comments: true }).unwrap();
+            let cleaner = Cleaner::new(CleanConfig { public_model: PUBLIC, strip, keep_only: None, keep_comments: true, force_shape: false }).unwrap();
             let mut proxy = ProxyStream::new(cleaner, "deepseek-v4.1-flash-1017", EVENT_BYTES_MAX);
             bench(|| {
                 proxy.reset();

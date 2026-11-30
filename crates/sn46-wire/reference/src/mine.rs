@@ -46,7 +46,7 @@ pub fn cleaned<'a>(
     keep_comments: bool,
     expected_model: &'static str,
 ) -> (Vec<u8>, Totals) {
-    let cleaner = Cleaner::new(CleanConfig { public_model: PUBLIC, strip, keep_only: None, keep_comments }).unwrap();
+    let cleaner = Cleaner::new(CleanConfig { public_model: PUBLIC, strip, keep_only: None, keep_comments, force_shape: false }).unwrap();
     let mut stream = ProxyStream::new(cleaner, expected_model, sn46_wire::sse::EVENT_BYTES_MAX);
     let mut out = Vec::new();
     for chunk in chunks {
