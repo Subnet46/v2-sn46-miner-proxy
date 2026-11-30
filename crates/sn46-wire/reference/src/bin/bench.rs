@@ -211,7 +211,7 @@ fn body(target: usize) -> Vec<u8> {
 fn rewrites() {
     println!("\n| prose body | serde_json::Value round trip (v1 proxy) | Rewrite::apply |");
     println!("|---|---|---|");
-    let rewrite = Rewrite::new(RewriteConfig { upstream_model: "deepseek:v4.1@flash-1017", limit_key: LimitKey::MaxTokens, remove: ROUTING_KEYS }).unwrap();
+    let rewrite = Rewrite::new(RewriteConfig { upstream_model: "deepseek:v4.1@flash-1017", limit_key: LimitKey::MaxTokens, remove: ROUTING_KEYS, allow: None, body_bytes_max: sn46_types::request::BODY_BYTES_MAX }).unwrap();
     let limit: OutputLimit = serde_json::from_str(r#"{"tokens":1024,"defaulted":false}"#).unwrap();
     let outgoing = Outgoing { mode: ServingMode::ThinkingOff, limit, stream: true };
     for target in [227, 13_000, 200_000, 2_000_000] {

@@ -23,6 +23,8 @@ fn rewriter() -> Rewrite {
         upstream_model: UP,
         limit_key: LimitKey::MaxTokens,
         remove: ROUTING_KEYS,
+        allow: None,
+        body_bytes_max: BODY_BYTES_MAX,
     })
     .unwrap()
 }
@@ -178,8 +180,14 @@ fn the_limit_key_is_per_provider() {
     let body = br#"{"model":"m","messages":[],"max_tokens":5}"#;
     let outgoing = Outgoing { mode: ServingMode::ThinkingOff, limit: limit(65_536), stream: false };
     let run = |limit_key| {
-        let rewrite =
-            Rewrite::new(RewriteConfig { upstream_model: UP, limit_key, remove: &[] }).unwrap();
+        let rewrite = Rewrite::new(RewriteConfig {
+            upstream_model: UP,
+            limit_key,
+            remove: &[],
+            allow: None,
+            body_bytes_max: BODY_BYTES_MAX,
+        })
+        .unwrap();
         let mut out = Vec::new();
         rewrite.apply(body, outgoing, &mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -472,18 +480,19 @@ fn deep_nesting_under_a_removed_key_is_validated_before_it_is_dropped() {
 
 #[test]
 fn a_17_mib_body_is_rewritten_and_one_byte_more_is_refused() {
+    // 17 MiB as rewritten: the members we write count against the limit too.
     let head = format!(r#"{{"model":"{M}","messages":[{{"role":"user","content":""#);
     let tail = r#""}],"user":"u"}"#;
-    let filler = BODY_BYTES_MAX - head.len() - tail.len();
+    let filler = BODY_BYTES_MAX - head.len() - tail.len() - 160;
     let body = format!("{head}{}{tail}", "x".repeat(filler));
-    assert_eq!(body.len(), BODY_BYTES_MAX);
+    assert_eq!(body.len(), BODY_BYTES_MAX - 160);
     let started = std::time::Instant::now();
     let (out, report) = apply(body.as_bytes(), true).unwrap();
     assert!(started.elapsed().as_millis() < 2_000, "took {:?}", started.elapsed());
     assert_eq!(report.removed, 1);
     assert!(out.ends_with(&format!(r#"x"}}],{TAIL_STREAM}"#)));
     assert!(out.len() < body.len() + 160);
-    let over = format!("{body} ");
+    let over = format!("{body}{}", " ".repeat(161));
     assert_eq!(apply(over.as_bytes(), true).unwrap_err(), RewriteError::TooLarge);
 }
 
@@ -492,9 +501,9 @@ fn many_small_members_are_walked_once() {
     let members: String = (0..200_000).map(|i| format!(r#""k{i}":{i},"#)).collect();
     let body = format!(r#"{{{members}"model":"m"}}"#);
     let started = std::time::Instant::now();
-    let (out, _) = apply(body.as_bytes(), false).unwrap();
+    // S7 refuses it (more than 256 top-level members), after one linear walk.
+    assert_eq!(apply(body.as_bytes(), false).unwrap_err(), RewriteError::TooManyFields);
     assert!(started.elapsed().as_millis() < 5_000, "took {:?}", started.elapsed());
-    assert!(out.ends_with(&format!(r#""k199999":199999,"model":"{UP}",{TAIL}"#)));
 }
 
 #[test]
@@ -538,8 +547,14 @@ fn refusals_become_untranslatable_for_the_upstream_seam() {
 #[test]
 fn a_rewrite_cannot_be_built_from_unsafe_settings() {
     let build = |upstream_model, remove: &[&str]| {
-        Rewrite::new(RewriteConfig { upstream_model, limit_key: LimitKey::MaxTokens, remove })
-            .map(|_| ())
+        Rewrite::new(RewriteConfig {
+            upstream_model,
+            limit_key: LimitKey::MaxTokens,
+            remove,
+            allow: None,
+            body_bytes_max: BODY_BYTES_MAX,
+        })
+        .map(|_| ())
     };
     let long = "x".repeat(129);
     for id in ["", "a\"b", "a\\b", "a\nb", "\u{e9}", long.as_str()] {
@@ -563,4 +578,124 @@ fn a_rewrite_cannot_be_built_from_unsafe_settings() {
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     assert_eq!(build(UP, &many), Err(RewriteConfigError::TooManyKeys));
     assert_eq!(build(UP, &many[..64]), Ok(()));
+}
+
+fn allowing(body_bytes_max: usize) -> Rewrite {
+    Rewrite::new(RewriteConfig {
+        upstream_model: UP,
+        limit_key: LimitKey::MaxTokens,
+        remove: ROUTING_KEYS,
+        allow: Some(sn46_wire::rewrite::CHAT_FIELDS),
+        body_bytes_max,
+    })
+    .unwrap()
+}
+
+fn apply_with(rewrite: &Rewrite, body: &[u8]) -> Result<(String, Rewritten), RewriteError> {
+    let mut out = Vec::new();
+    let outgoing = Outgoing { mode: ServingMode::ThinkingOff, limit: limit(64), stream: false };
+    let result = rewrite.apply(body, outgoing, &mut out);
+    if result.is_err() {
+        assert!(out.is_empty(), "a refused body leaves nothing to send");
+    }
+    result.map(|report| (String::from_utf8(out).unwrap(), report))
+}
+
+#[test]
+fn the_allow_list_drops_every_key_it_does_not_name() {
+    // W1: vendor and gateway switches never reach a provider.
+    let body = br#"{"model":"m","messages":[],"temperature":0.2,"plugins":[],"service_tier":"x","web_search_options":{},"best_of":2,"min_tokens":5,"ignore_eos":true,"Temperature":1,"tools":[]}"#;
+    let (out, report) = apply_with(&allowing(BODY_BYTES_MAX), body).unwrap();
+    assert_eq!(
+        out,
+        format!(r#"{{"model":"{UP}","messages":[],"temperature":0.2,"tools":[],{TAIL}"#)
+    );
+    assert_eq!(report.not_allowed, 7, "{report:?}");
+    // Without an allow list the same keys pass, as before S2.
+    let (out, report) = apply(body, false).unwrap();
+    assert!(out.contains(r#""plugins":[]"#) && report.not_allowed == 0);
+}
+
+#[test]
+fn a_body_above_the_providers_limit_is_too_large() {
+    let body = format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "x".repeat(300)
+    );
+    assert_eq!(
+        apply_with(&allowing(256), body.as_bytes()).map(|_| ()),
+        Err(RewriteError::TooLarge)
+    );
+    assert!(
+        apply_with(&allowing(body.len() + 200), body.as_bytes()).is_ok(),
+        "with room for what we write"
+    );
+}
+
+#[test]
+fn too_many_fields_refuse_the_body() {
+    let top: String = (0..256).map(|i| format!(r#""k{i}":1,"#)).collect();
+    let ok = format!(r#"{{{top}"model":"m"}}"#).replacen(r#""k0":1,"#, "", 1);
+    assert!(apply(ok.as_bytes(), false).is_ok(), "256 top-level members");
+    let over = format!(r#"{{{top}"model":"m"}}"#);
+    assert_eq!(apply(over.as_bytes(), false).map(|_| ()), Err(RewriteError::TooManyFields));
+    // 100,001 members in all, deep inside one kept field.
+    let inner: String = (0..100_000).map(|i| format!(r#"{{"a":{i}}},"#)).collect();
+    let deep = format!(r#"{{"model":"m","tools":[{}]}}"#, inner.trim_end_matches(','));
+    assert_eq!(apply(deep.as_bytes(), false).map(|_| ()), Err(RewriteError::TooManyFields));
+    // A colon inside a string is not a member.
+    let colons = format!(r#"{{"model":"m","messages":[{{"content":"{}"}}]}}"#, ":".repeat(200_000));
+    assert!(apply(colons.as_bytes(), false).is_ok());
+}
+
+#[test]
+fn an_n_other_than_one_is_refused() {
+    for n in ["2", "0", "1.0", "\"1\"", "true"] {
+        let body = format!(r#"{{"model":"m","messages":[],"n":{n}}}"#);
+        assert_eq!(
+            apply(body.as_bytes(), false).map(|_| ()),
+            Err(RewriteError::NotOneChoice),
+            "{n}"
+        );
+    }
+    for n in ["1", "null"] {
+        let body = format!(r#"{{"model":"m","messages":[],"n":{n}}}"#);
+        assert!(apply(body.as_bytes(), false).is_ok(), "{n}");
+    }
+    // Two of them is the duplicate the router refuses first.
+    let twice = br#"{"model":"m","n":1,"n":2}"#;
+    assert_eq!(apply(twice, false).map(|_| ()), Err(RewriteError::DuplicateKey));
+}
+
+#[test]
+fn an_allow_list_or_limit_that_contradicts_the_rewrite_cannot_be_built() {
+    let build = |allow: &[&str], body_bytes_max| {
+        Rewrite::new(RewriteConfig {
+            upstream_model: UP,
+            limit_key: LimitKey::MaxTokens,
+            remove: ROUTING_KEYS,
+            allow: Some(allow),
+            body_bytes_max,
+        })
+        .map(|_| ())
+    };
+    for key in ["model", "Model", "messages", "max_tokens", "user", "thinking", "", "a b"] {
+        assert_eq!(build(&[key], BODY_BYTES_MAX), Err(RewriteConfigError::BadAllowKey), "{key:?}");
+    }
+    assert_eq!(build(&["temperature"], 0), Err(RewriteConfigError::BadBodyLimit));
+    assert_eq!(build(&["temperature"], BODY_BYTES_MAX + 1), Err(RewriteConfigError::BadBodyLimit));
+    assert_eq!(build(sn46_wire::rewrite::CHAT_FIELDS, BODY_BYTES_MAX), Ok(()));
+}
+
+#[test]
+fn the_rewritten_body_is_held_to_the_providers_limit_too() {
+    // Codex gate pass 1: a body at the limit grows by the members we write.
+    let body = format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "x".repeat(300)
+    );
+    let at_limit = allowing(body.len());
+    assert_eq!(apply_with(&at_limit, body.as_bytes()).map(|_| ()), Err(RewriteError::TooLarge));
+    let (out, _) = apply_with(&allowing(body.len() + 200), body.as_bytes()).unwrap();
+    assert!(out.len() <= body.len() + 200);
 }

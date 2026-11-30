@@ -76,6 +76,8 @@ fn every_entry_holds_the_rules_and_builds_a_rewrite_and_a_cleaner() {
             upstream_model: entry.upstream_model,
             limit_key: entry.limit_key,
             remove: entry.remove,
+            allow: Some(entry.request_allow),
+            body_bytes_max: entry.body_bytes_max as usize,
         })
         .unwrap_or_else(|e| panic!("{:?}: {e}", entry.provider));
         Cleaner::new(CleanConfig {

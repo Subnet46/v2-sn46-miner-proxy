@@ -12,7 +12,7 @@
 
 use sn46_types::ids::Provider;
 use sn46_wire::clean::{OPENAI_FIELDS, StripRule};
-use sn46_wire::rewrite::{LimitKey, ROUTING_KEYS};
+use sn46_wire::rewrite::{CHAT_FIELDS, LimitKey, ROUTING_KEYS};
 
 /// One mebibyte.
 const MIB: u32 = 1024 * 1024;
@@ -63,6 +63,8 @@ pub struct Entry {
     pub thinking_off: ThinkingOff,
     /// Top-level request keys removed besides the reasoning ones.
     pub remove: &'static [&'static str],
+    /// The request allow list (S2): the only other top-level keys the provider gets.
+    pub request_allow: &'static [&'static str],
     /// The response allow list (S3): the only members that reach a customer.
     pub keep_only: &'static [StripRule],
     /// In-flight requests a new key group starts with: the parallel streams the check saw it
@@ -92,6 +94,7 @@ const DEEPINFRA: Entry = Entry {
     limit_key: LimitKey::MaxTokens,
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
+    request_allow: CHAT_FIELDS,
     keep_only: OPENAI_FIELDS,
     capacity_start: 32,
     // Its documented limit: 200 in flight per model per account.
@@ -110,6 +113,7 @@ const SURPLUS: Entry = Entry {
     limit_key: LimitKey::MaxTokens,
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
+    request_allow: CHAT_FIELDS,
     keep_only: OPENAI_FIELDS,
     capacity_start: 32,
     capacity_max: CAPACITY_CEILING,
@@ -126,6 +130,7 @@ const OPENSCALE: Entry = Entry {
     limit_key: LimitKey::MaxTokens,
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
+    request_allow: CHAT_FIELDS,
     keep_only: OPENAI_FIELDS,
     // 14 of 16 parallel streams succeeded: 4 is the level it carried whole.
     capacity_start: 4,
@@ -143,6 +148,7 @@ const ENGY: Entry = Entry {
     limit_key: LimitKey::MaxTokens,
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
+    request_allow: CHAT_FIELDS,
     keep_only: OPENAI_FIELDS,
     capacity_start: 32,
     capacity_max: CAPACITY_CEILING,
@@ -162,6 +168,7 @@ const FAKE: Entry = Entry {
     limit_key: LimitKey::MaxTokens,
     thinking_off: ThinkingOff::ReasoningDisabled,
     remove: ROUTING_KEYS,
+    request_allow: CHAT_FIELDS,
     keep_only: OPENAI_FIELDS,
     capacity_start: 64,
     capacity_max: CAPACITY_CEILING,
@@ -213,6 +220,10 @@ impl Entry {
         debug_assert!(self.body_bytes_max <= CHECKED_BODY_BYTES_MAX);
         debug_assert!(self.output_floor >= 1);
         debug_assert!(!self.keep_only.is_empty(), "S3: every provider has a response allow list");
+        debug_assert!(
+            !self.request_allow.is_empty(),
+            "S2: every provider has a request allow list"
+        );
         debug_assert!((1..=self.capacity_max).contains(&self.capacity_start));
         debug_assert!(self.capacity_max <= CAPACITY_CEILING);
     }
