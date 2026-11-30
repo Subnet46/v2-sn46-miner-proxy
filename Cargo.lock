@@ -259,6 +259,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "sn46-groups"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "sn46-hop"
 version = "0.0.0"
 source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=3d6db63f33901d00a2947f07bcbf4f98a5347179#3d6db63f33901d00a2947f07bcbf4f98a5347179"
