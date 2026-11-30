@@ -17,6 +17,12 @@ dev = ["sn46-providers/dev", "sn46-hop/dev", "sn46-types/dev"]
 name = "sn46-proxy"
 path = "src/main.rs"
 
+# A router's side for runs before router-bin exists: attest, pin, present, send (dev key kit).
+[[bin]]
+name = "sn46-proxy-probe"
+path = "src/bin/probe.rs"
+required-features = ["dev"]
+
 # A provider for tests and load runs: OpenAI-shaped answers with set delays, limits and errors.
 [[bin]]
 name = "sn46-fake-provider"
