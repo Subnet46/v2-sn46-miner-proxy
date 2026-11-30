@@ -11,9 +11,11 @@
 
 pub mod admit;
 pub mod app;
+pub mod channel;
 pub mod clock;
 pub mod config;
 pub mod dstack;
+pub mod egress;
 pub mod server;
 pub mod tls;
 pub mod trust;
