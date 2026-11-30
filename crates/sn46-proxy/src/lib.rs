@@ -9,12 +9,14 @@
 //! - [`app`]: what one boot holds; [`server`]: the HTTP/2 listener and the routes.
 #![forbid(unsafe_code)]
 
+pub mod admit;
 pub mod app;
 pub mod clock;
 pub mod config;
 pub mod dstack;
 pub mod server;
 pub mod tls;
+pub mod trust;
 
 use std::convert::Infallible;
 

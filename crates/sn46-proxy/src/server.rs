@@ -9,7 +9,10 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use sn46_hop::http::{PATH_ATTESTATION, hex, report_data, unhex};
+use sn46_hop::http::{
+    PATH_ATTESTATION, PATH_DELEGATION, PATH_SNAPSHOT, chain_from_bytes, hex, report_data, unhex,
+};
+use sn46_log::events::ProxyEvent;
 use tokio::net::TcpSocket;
 use tokio_rustls::TlsAcceptor;
 
@@ -29,9 +32,12 @@ pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// The largest body other than an attempt's: chains, snapshots, queries.
 pub const SMALL_BODY_BYTES_MAX: usize = 1 << 20;
 
-/// What one connection knows beyond the app: set by `POST /v1/delegation`.
+/// What one connection knows beyond the app: the chain `POST /v1/delegation` presented. Checked
+/// on every envelope, never trusted for having been presented (C11).
 #[derive(Debug, Default)]
-pub struct Conn {}
+pub struct Conn {
+    pub chain: Option<crate::admit::Presented>,
+}
 
 /// Binds `addr` and serves until the process ends.
 pub async fn run(
@@ -90,10 +96,11 @@ pub async fn route(
     conn: &std::sync::Mutex<Conn>,
     request: Request<Incoming>,
 ) -> Response<Body> {
-    let _ = conn;
     let path = request.uri().path().to_owned();
     match (request.method().clone(), path.as_str()) {
         (Method::GET, PATH_ATTESTATION) => attestation(app, request.uri().query()).await,
+        (Method::POST, PATH_DELEGATION) => delegation(conn, request.into_body()).await,
+        (Method::POST, PATH_SNAPSHOT) => snapshot(app, request.into_body()).await,
         _ => status(StatusCode::NOT_FOUND),
     }
 }
@@ -142,6 +149,47 @@ async fn attestation(app: &App, query: Option<&str>) -> Response<Body> {
     match doc.to_body() {
         Ok(body) => json(StatusCode::OK, body),
         Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// `POST /v1/delegation`: the chain this connection's envelopes are signed under. Only its shape
+/// is checked here; the acceptor checks the chain itself on every envelope.
+async fn delegation(conn: &std::sync::Mutex<Conn>, body: Incoming) -> Response<Body> {
+    let Some(bytes) = read_body(body, SMALL_BODY_BYTES_MAX).await else {
+        return status(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    match chain_from_bytes(&bytes) {
+        Ok(chain) => {
+            conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chain = Some(chain);
+            status(StatusCode::NO_CONTENT)
+        }
+        Err(_) => status(StatusCode::BAD_REQUEST),
+    }
+}
+
+/// `POST /v1/snapshot`: a control-signed snapshot a router forwards. A newer one sets the payee and
+/// may carry a newer revocation list; an older or equal one is a 409, an invalid one a 403.
+async fn snapshot(app: &App, body: Incoming) -> Response<Body> {
+    let max = sn46_types::snapshot::SNAPSHOT_BYTES_MAX
+        .saturating_add(sn46_hop::signed::SIGNED_SNAPSHOT_HEADER);
+    let Some(bytes) = read_body(body, max).await else {
+        return status(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    let held = app.snapshot_version.load(std::sync::atomic::Ordering::Acquire);
+    let now = crate::clock::now_secs();
+    match crate::trust::apply_snapshot(app.holder(), &bytes, held, now) {
+        Ok(applied) => {
+            app.snapshot_version.fetch_max(applied.version, std::sync::atomic::Ordering::AcqRel);
+            if applied.revocations_taken {
+                let version = app.acceptor.revocation_version();
+                let keys =
+                    u32::try_from(app.acceptor.revocations().keys().len()).unwrap_or(u32::MAX);
+                app.log(&ProxyEvent::RevocationApplied { version, keys });
+            }
+            status(StatusCode::NO_CONTENT)
+        }
+        Err(sn46_hop::signed::OpenError::Stale { .. }) => status(StatusCode::CONFLICT),
+        Err(_) => status(StatusCode::FORBIDDEN),
     }
 }
 

@@ -41,7 +41,13 @@ async fn start(config: Config) -> Result<(), String> {
     let boot = sn46_hop::crypto::random_32().map_err(|_| "boot id: no randomness".to_owned())?;
     let mut boot_id = [0u8; 8];
     boot_id.copy_from_slice(boot.get(..8).unwrap_or(&[0; 8]));
+    let root = sn46_proxy::trust::root(&config).map_err(|e| format!("trust: {e}"))?;
+    let acceptor =
+        sn46_proxy::trust::acceptor(key.identity, root).map_err(|e| format!("trust: {e}"))?;
     let app = Arc::new(App {
+        root,
+        acceptor,
+        snapshot_version: std::sync::atomic::AtomicU64::new(0),
         identity: key.identity,
         hotkey: config.hotkey,
         boot_id: u64::from_le_bytes(boot_id),
