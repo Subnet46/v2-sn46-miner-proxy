@@ -90,6 +90,8 @@ pub enum Dropped {
     Unreadable,
     /// A provider error: its text can name the provider. The caller sends its own.
     ErrorWithheld,
+    /// Tokens or a finish after the stream was cut at the customer's output limit (ADR 0005).
+    PastLimit,
 }
 
 /// What became of one block.
@@ -235,6 +237,22 @@ fn shape_lookalike(key: &[u8]) -> bool {
     })
 }
 
+/// Where the value of the top-level `choices` member of the strict JSON object `json` is.
+fn choices_value(json: &[u8]) -> Option<Range<usize>> {
+    let mut members = sn46_types::json::Members::open(json, 0)?;
+    let mut buffer: sn46_types::json::KeyBuf = [0; sn46_types::json::KEY_BYTES_MAX];
+    // Bounded by the event: every member consumes bytes of it.
+    while let Some(sn46_types::json::Step::Member(member)) = members.next() {
+        let depth = classify::EVENT_DEPTH_MAX.saturating_sub(1);
+        let end = sn46_types::json::skip(json, member.value, depth)?;
+        if sn46_types::json::key_name(json, &member, &mut buffer) == b"choices" {
+            return Some(member.value..end);
+        }
+        members.keep(end);
+    }
+    None
+}
+
 /// Whether the JSON string token `quoted` (quotes included) decodes to an allowed finish reason.
 fn allowed_reason(quoted: &[u8]) -> bool {
     let inner = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or(&[]);
@@ -326,6 +344,14 @@ pub struct Cleaner {
     keep_only: Option<&'static [StripRule]>,
     keep_comments: bool,
     force_shape: bool,
+    /// The provider's `created` as written (a number), from the first chunk that had one: our
+    /// own `length` chunk carries it (Codex gate pass 6). Empty until seen.
+    created: Vec<u8>,
+    /// Whether a delta's `content` and `tool_calls` reach the customer under these rules: what
+    /// counts as answer text for a cut (reasoning the allow list strips does not).
+    keeps_content: bool,
+    keeps_tool_calls: bool,
+    keeps_refusal: bool,
     /// `"public-id"`, quotes included.
     model_value: Vec<u8>,
     /// `"our-completion-id"`, quotes included; empty: the provider's id stays.
@@ -349,15 +375,27 @@ impl Cleaner {
         }
         let mut model_value = Vec::with_capacity(config.public_model.len().saturating_add(2));
         quote_into(config.public_model, &mut model_value);
-        let cleaner = Self {
+        let mut cleaner = Self {
             rules: config.strip,
             keep_only: config.keep_only,
             keep_comments: config.keep_comments,
             force_shape: config.force_shape,
+            created: Vec::new(),
+            keeps_content: false,
+            keeps_tool_calls: false,
+            keeps_refusal: false,
             model_value,
             id_value: Vec::new(),
             scratch: Vec::new(),
         };
+        let cut = |scope, key: &str| {
+            listed(config.strip, scope, key.as_bytes())
+                || config.keep_only.is_some_and(|kept| !listed(kept, scope, key.as_bytes()))
+        };
+        let delta_kept = !cut(Scope::Top, "choices") && !cut(Scope::Choice, "delta");
+        cleaner.keeps_content = delta_kept && !cut(Scope::Delta, "content");
+        cleaner.keeps_tool_calls = delta_kept && !cut(Scope::Delta, "tool_calls");
+        cleaner.keeps_refusal = delta_kept && !cut(Scope::Delta, "refusal");
         cleaner.debug_check();
         Ok(cleaner)
     }
@@ -376,6 +414,29 @@ impl Cleaner {
     /// The next answer has no completion id until one is set: the provider's passes.
     pub(crate) fn clear_completion_id(&mut self) {
         self.id_value.clear();
+        self.created.clear();
+    }
+
+    /// Keeps the top-level `created` of the event data `data` when none is kept yet. One pass
+    /// over the top-level members, done only until the first chunk that has it.
+    pub(crate) fn note_created(&mut self, data: &[u8]) {
+        if !self.created.is_empty() {
+            return;
+        }
+        let (_, d) = classify::trim_json(data);
+        let Some(mut members) = sn46_types::json::Members::open(d, 0) else { return };
+        let mut buffer: sn46_types::json::KeyBuf = [0; sn46_types::json::KEY_BYTES_MAX];
+        // Bounded by the event: every member consumes bytes of it.
+        while let Some(sn46_types::json::Step::Member(member)) = members.next() {
+            let depth = classify::EVENT_DEPTH_MAX.saturating_sub(1);
+            let Some(end) = sn46_types::json::skip(d, member.value, depth) else { return };
+            let named = sn46_types::json::key_name(d, &member, &mut buffer) == b"created";
+            if named && sn46_types::json::count(d, member.value).is_some() {
+                self.created = d.get(member.value..end).unwrap_or(&[]).to_vec();
+                return;
+            }
+            members.keep(end);
+        }
     }
 
     pub fn debug_check(&self) {
@@ -466,6 +527,77 @@ impl Cleaner {
         }
         self.scratch = scratch;
         (verdict, emitted)
+    }
+
+    /// Whether the event `verdict` was read from carried answer text that these rules let
+    /// through: content, tool calls or a refusal, not reasoning the allow list strips (Codex gate
+    /// passes 3 and 4).
+    pub fn retains_answer(&self, verdict: &Verdict<'_>) -> bool {
+        (self.keeps_content && verdict.visible_chars > 0)
+            || (self.keeps_tool_calls && verdict.tool_calls_bytes > 0)
+            || (self.keeps_refusal && verdict.refusal_chars > 0)
+    }
+
+    /// Cleans `event` as [`Cleaner::event`] does, with its top-level `choices` cut: what is left
+    /// of an event past the customer's limit, so its usage still reaches the customer.
+    pub(crate) fn event_without_choices<'e>(
+        &mut self,
+        event: &Event<'e>,
+        out: &mut Vec<u8>,
+    ) -> (Verdict<'e>, Emitted) {
+        let Some(data) = event.data else {
+            return self.event(event, out);
+        };
+        let mut cleaned = Vec::with_capacity(data.len());
+        let (verdict, emitted) = self.splice(data, 0..data.len(), OBJECT_CHUNK, &mut cleaned);
+        if emitted != Emitted::Forwarded {
+            return (verdict, emitted);
+        }
+        // An OpenAI usage chunk keeps `"choices":[]` (Codex gate pass 6).
+        let (_, json) = classify::trim_json(&cleaned);
+        let edited = match choices_value(json) {
+            Some(value) => [
+                json.get(..value.start).unwrap_or(&[]),
+                b"[]",
+                json.get(value.end..).unwrap_or(&[]),
+            ]
+            .concat(),
+            None => json.to_vec(),
+        };
+        // Line by line, as `event` writes data it re-encodes: the data of a multi-line event
+        // keeps its newlines, and every line needs its own `data:` (Codex gate pass 8).
+        for line in edited.split(|&byte| byte == b'\n') {
+            out.extend_from_slice(b"data: ");
+            out.extend_from_slice(line);
+            out.push(b'\n');
+        }
+        out.push(b'\n');
+        (verdict, emitted)
+    }
+
+    /// Appends our own last event of an answer cut at the customer's limit: a chunk with no
+    /// delta and `finish_reason` `length`, under the public model and our completion id.
+    pub fn cut_event(&self, out: &mut Vec<u8>) {
+        self.debug_check();
+        let before = out.len();
+        out.extend_from_slice(b"data: {");
+        if !self.id_value.is_empty() {
+            out.extend_from_slice(b"\"id\":");
+            out.extend_from_slice(&self.id_value);
+            out.push(b',');
+        }
+        out.extend_from_slice(b"\"object\":");
+        out.extend_from_slice(OBJECT_CHUNK);
+        if !self.created.is_empty() {
+            out.extend_from_slice(b",\"created\":");
+            out.extend_from_slice(&self.created);
+        }
+        out.extend_from_slice(b",\"model\":");
+        out.extend_from_slice(&self.model_value);
+        out.extend_from_slice(
+            b",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        );
+        debug_assert!(out.len() > before);
     }
 
     /// Cleans a whole JSON body (a non-streaming answer), appending it to `out`.
