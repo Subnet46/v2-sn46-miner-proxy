@@ -10,7 +10,8 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use sn46_hop::http::{
-    PATH_ATTESTATION, PATH_DELEGATION, PATH_SNAPSHOT, chain_from_bytes, hex, report_data, unhex,
+    PATH_ATTESTATION, PATH_CHAT, PATH_DELEGATION, PATH_SNAPSHOT, chain_from_bytes, hex,
+    report_data, unhex,
 };
 use sn46_log::events::ProxyEvent;
 use tokio::net::TcpSocket;
@@ -92,7 +93,7 @@ async fn serve_connection(
 
 /// One request to its handler.
 pub async fn route(
-    app: &App,
+    app: &Arc<App>,
     conn: &std::sync::Mutex<Conn>,
     request: Request<Incoming>,
 ) -> Response<Body> {
@@ -101,6 +102,11 @@ pub async fn route(
         (Method::GET, PATH_ATTESTATION) => attestation(app, request.uri().query()).await,
         (Method::POST, PATH_DELEGATION) => delegation(conn, request.into_body()).await,
         (Method::POST, PATH_SNAPSHOT) => snapshot(app, request.into_body()).await,
+        (Method::POST, PATH_CHAT) => {
+            let chain = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chain;
+            let (parts, body) = request.into_parts();
+            crate::chat::chat(app, chain, &parts.headers, body).await
+        }
         _ => status(StatusCode::NOT_FOUND),
     }
 }
@@ -122,9 +128,24 @@ pub fn json(status_code: StatusCode, body: Vec<u8>) -> Response<Body> {
     response
 }
 
+/// How long a peer may take to send a whole body: a stalled upload gives back what it holds
+/// (Codex pass 2).
+pub const UPLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The whole body, at most `max` bytes.
 pub async fn read_body(body: Incoming, max: usize) -> Option<Bytes> {
-    Limited::new(body, max).collect().await.ok().map(http_body_util::Collected::to_bytes)
+    read_within(body, max, UPLOAD_DEADLINE).await
+}
+
+/// The whole body, at most `max` bytes, within `deadline`; `None` past either.
+pub async fn read_within<B>(body: B, max: usize, deadline: std::time::Duration) -> Option<Bytes>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let collect = Limited::new(body, max).collect();
+    let collected = tokio::time::timeout(deadline, collect).await.ok()?;
+    collected.ok().map(http_body_util::Collected::to_bytes)
 }
 
 /// `GET /attestation?nonce=<64 hex>` (P0 §8): a quote over the boot key, the nonce and the hotkey.
@@ -172,14 +193,20 @@ async fn delegation(conn: &std::sync::Mutex<Conn>, body: Incoming) -> Response<B
 async fn snapshot(app: &App, body: Incoming) -> Response<Body> {
     let max = sn46_types::snapshot::SNAPSHOT_BYTES_MAX
         .saturating_add(sn46_hop::signed::SIGNED_SNAPSHOT_HEADER);
+    // Read before any signature is checked, so it takes its share of the same budget as an
+    // attempt's body (Codex pass 2).
+    let Some(_share) = app.budget.take(max, crate::budget::WAIT).await else {
+        return status(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let Some(bytes) = read_body(body, max).await else {
         return status(StatusCode::PAYLOAD_TOO_LARGE);
     };
-    let held = app.snapshot_version.load(std::sync::atomic::Ordering::Acquire);
     let now = crate::clock::now_secs();
-    match crate::trust::apply_snapshot(app.holder(), &bytes, held, now) {
+    let mut held = app.snapshot_version.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match crate::trust::apply_snapshot(app.holder(), &bytes, *held, now) {
         Ok(applied) => {
-            app.snapshot_version.fetch_max(applied.version, std::sync::atomic::Ordering::AcqRel);
+            *held = applied.version;
+            drop(held);
             if applied.revocations_taken {
                 let version = app.acceptor.revocation_version();
                 let keys =
@@ -201,4 +228,31 @@ pub fn listen_addr(config: &crate::config::Config) -> SocketAddr {
     }
     let _ = config;
     SocketAddr::from(([0, 0, 0, 0], PORT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A body that never sends a byte nor ends.
+    struct Stalled;
+
+    impl hyper::body::Body for Stalled {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_upload_is_given_up_at_its_deadline() {
+        let started = std::time::Instant::now();
+        let read = read_within(Stalled, 1 << 20, std::time::Duration::from_millis(100)).await;
+        assert!(read.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 }

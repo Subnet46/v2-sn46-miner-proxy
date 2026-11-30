@@ -1,0 +1,402 @@
+//! The hop stream of one attempt (P0 §2): the provider's bytes through the splitter, classifier and
+//! cleaner (`ProxyStream`), `: sn46-first` before the event that carries the first token, the
+//! cleaned events (or, for a customer who did not stream, one assembled document), and
+//! `: sn46-meta v1` last. A send that fails means the hop is gone: the provider call is dropped,
+//! which cancels it, and the attempt is remembered as `router_gone` with the usage so far.
+
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use sn46_groups::{KeyId, Outcome};
+use sn46_hop::format::{CompletionStatus, FIRST, GroupNow, HopUsage, Meta};
+use sn46_log::events::ProxyEvent;
+use sn46_log::trace::ProxyTimings;
+use sn46_types::attest::Envelope;
+use sn46_types::ids::Model;
+use sn46_wire::clean::{CleanConfig, Cleaner};
+use sn46_wire::document::Assembler;
+use sn46_wire::stream::{ProxyStream, Totals};
+use tokio::sync::mpsc;
+
+use crate::clock;
+use crate::reservation::Reservation;
+use crate::upstream::{Upstream, group_id};
+
+/// No provider byte for this long: the provider is gone (P0 §2).
+pub const IDLE: Duration = Duration::from_secs(120);
+/// The longest stream (P0 §2).
+pub const LONGEST: Duration = Duration::from_secs(15 * 60);
+/// No first token by then: the provider has stalled. The router's whole first-token wait (R14);
+/// past it no router still waits, and the group's slot is freed.
+pub const FIRST_TOKEN_MAX: Duration = Duration::from_secs(60);
+
+/// An accepted attempt and when its steps happened.
+#[derive(Debug, Clone, Copy)]
+pub struct Attempt {
+    pub envelope: Envelope,
+    pub started: Instant,
+    /// From arrival to the envelope's acceptance.
+    pub verified: Duration,
+}
+
+/// How the provider's stream ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The provider closed it.
+    Closed,
+    /// It broke, stalled, ran too long, or sent what cannot be split.
+    Broken,
+    /// The hop to the router is gone.
+    HopLost,
+}
+
+/// What the pump measured.
+#[derive(Debug, Clone, Copy, Default)]
+struct Marks {
+    first_token: Option<Duration>,
+    last_token: Option<Duration>,
+}
+
+/// The cleaner for one answer: our model id, the provider's response allow list, our shape, and a
+/// completion id made from the request id.
+fn cleaner(up: &Upstream, envelope: &Envelope) -> Option<Cleaner> {
+    let mut cleaner = Cleaner::new(CleanConfig {
+        public_model: Model::DeepSeekV41Flash.public_id(),
+        strip: &[],
+        keep_only: Some(up.entry.keep_only),
+        keep_comments: false,
+        force_shape: true,
+    })
+    .ok()?;
+    let id = format!("chatcmpl-{}", sn46_hop::http::hex(&envelope.request.to_bytes()));
+    cleaner.set_completion_id(&id).ok()?;
+    Some(cleaner)
+}
+
+/// Streams one provider answer to the hop and remembers how it ended.
+pub async fn pump(
+    reservation: Reservation,
+    attempt: Attempt,
+    provider: (hyper::Response<Incoming>, Duration),
+    tx: mpsc::Sender<Bytes>,
+) {
+    let app = reservation.app().clone();
+    let id = reservation.id();
+    let (Some(up), (response, headers_at)) = (reservation.upstream(), provider) else { return };
+    let Some(cleaner) = cleaner(up, &attempt.envelope) else {
+        reservation.finish(Outcome::Failed);
+        return;
+    };
+    let mut stream =
+        ProxyStream::new(cleaner, up.entry.returned_model, sn46_hop::sse::EVENT_BYTES_MAX);
+    if up.entry.output_floor > attempt.envelope.limit_tokens {
+        stream.cut_at(attempt.envelope.limit_tokens);
+    }
+    let mut assembler = (!attempt.envelope.stream).then(Assembler::new);
+    let mut marks = Marks::default();
+    let hop = Hop { tx: &tx, started: attempt.started };
+    let mut end = relay(&mut stream, &mut assembler, response.into_body(), hop, &mut marks).await;
+    if end == End::Closed {
+        end = finish(&mut stream, assembler.as_mut(), hop).await;
+    }
+    if end == End::Closed && assembler.is_some() {
+        end = send_document(assembler.as_ref(), hop).await;
+    }
+    let group = group_now(up, id);
+    let timings = timings(&attempt, headers_at, &marks, stream.token_events());
+    let meta = meta(stream.totals(), end, timings, group, stream.cleaner().last_finish());
+    if end != End::HopLost && !hop.send(Bytes::from(meta_line(&meta))).await {
+        end = End::HopLost;
+    }
+    let up_provider = up.entry.provider;
+    let token_events = stream.token_events();
+    let events = u32::try_from(stream.totals().events).unwrap_or(u32::MAX);
+    reservation.finish(pool_outcome(end, meta.complete));
+    if end == End::Broken {
+        app.log(&ProxyEvent::ProviderCut { slot: group.id, provider: up_provider, events });
+    }
+    let served = sn46_recall::Served {
+        provider: up_provider,
+        group: group.id,
+        usage: meta.usage,
+        own_output: u64::from(token_events),
+        raw_model: meta.raw_model.clone(),
+        status: status(end, &meta),
+        timings,
+    };
+    app.counters.served();
+    app.remember(sn46_recall::entry(&attempt.envelope, served, clock::now_ms()));
+}
+
+/// What the key's group learns: a success only for a whole generation; anything else releases
+/// the key and teaches nothing, so cut, errored or abandoned answers never grow a group's
+/// capacity (Codex pass 2).
+pub fn pool_outcome(end: End, complete: bool) -> Outcome {
+    if end == End::Closed && complete { Outcome::Success } else { Outcome::Failed }
+}
+
+/// How long the next provider read may wait: the idle limit (or what is left of the first-token
+/// wait), never past the stream's lifetime; `None` when that is over (Codex pass 2).
+pub fn read_wait(first_sent: bool, waited: Duration) -> Option<Duration> {
+    let left = LONGEST.checked_sub(waited).filter(|left| !left.is_zero())?;
+    let idle = if first_sent {
+        IDLE
+    } else {
+        IDLE.min(FIRST_TOKEN_MAX.checked_sub(waited).filter(|w| !w.is_zero())?)
+    };
+    Some(idle.min(left))
+}
+
+/// How the attempt is remembered: complete only for a whole generation (the shared test, no error
+/// event, not ended by `finish_reason: "error"`); the router gone if the hop went; failed
+/// otherwise.
+fn status(end: End, meta: &Meta) -> CompletionStatus {
+    match end {
+        End::HopLost => CompletionStatus::RouterGone,
+        End::Closed if meta.complete => CompletionStatus::Complete,
+        End::Closed | End::Broken => CompletionStatus::Failed,
+    }
+}
+
+/// The group a key belongs to, as the meta reports it.
+fn group_now(up: &Upstream, id: KeyId) -> GroupNow {
+    let view = up.pool().group_view(id, clock::now_ms());
+    view.map_or(GroupNow { id: group_id(up.entry.provider, id), capacity: 0, in_flight: 0 }, |v| {
+        GroupNow {
+            id: crate::upstream::view_id(up.entry.provider, &v),
+            capacity: v.capacity,
+            in_flight: v.in_flight,
+        }
+    })
+}
+
+/// The hop's sending side and when the attempt started: every send is bounded by the attempt's
+/// deadlines, so a router that keeps its connection open but stops reading cannot hold the key.
+#[derive(Debug, Clone, Copy)]
+struct Hop<'a> {
+    tx: &'a mpsc::Sender<Bytes>,
+    started: Instant,
+}
+
+impl Hop<'_> {
+    /// Whether `bytes` were queued before [`IDLE`] and the stream's [`LONGEST`] ran out.
+    async fn send(&self, bytes: Bytes) -> bool {
+        let left = LONGEST.saturating_sub(self.started.elapsed());
+        send_within(self.tx, bytes, IDLE.min(left)).await
+    }
+}
+
+/// Queues `bytes` within `limit`; false when the hop is gone or did not take them in time.
+pub async fn send_within(tx: &mpsc::Sender<Bytes>, bytes: Bytes, limit: Duration) -> bool {
+    matches!(tokio::time::timeout(limit, tx.send(bytes)).await, Ok(Ok(())))
+}
+
+/// Relays provider frames until the provider closes, breaks, stalls or the hop goes.
+async fn relay(
+    stream: &mut ProxyStream,
+    assembler: &mut Option<Assembler>,
+    mut body: Incoming,
+    hop: Hop<'_>,
+    marks: &mut Marks,
+) -> End {
+    let (tx, started) = (hop.tx, hop.started);
+    let mut out = Vec::new();
+    let mut first_sent = false;
+    loop {
+        let Some(wait) = read_wait(first_sent, started.elapsed()) else {
+            return End::Broken;
+        };
+        // A router that gives up closes the hop: noticed at once, also while nothing is sent yet
+        // (a customer who did not stream gets nothing before the end).
+        let Some(frame) = next_frame(&mut body, tx, wait).await else {
+            return End::HopLost;
+        };
+        let frame = match frame {
+            Err(_) | Ok(Some(Err(_))) => return End::Broken,
+            Ok(None) => return End::Closed,
+            Ok(Some(Ok(frame))) => frame,
+        };
+        if started.elapsed() > LONGEST {
+            return End::Broken;
+        }
+        let Some(data) = frame.data_ref() else { continue };
+        out.clear();
+        let tokens_before = stream.totals().tokens;
+        if stream.feed(data, &mut out).is_err() {
+            return End::Broken;
+        }
+        // Only a frame that brought tokens moves the last-token time: a late usage frame or a
+        // comment does not lower the measured rate (Codex pass 1).
+        if stream.totals().tokens > tokens_before {
+            marks.last_token = Some(started.elapsed());
+        }
+        if !first_sent && stream.totals().tokens > 0 {
+            first_sent = true;
+            marks.first_token = Some(started.elapsed());
+            if !hop.send(Bytes::from_static(FIRST)).await {
+                return End::HopLost;
+            }
+        }
+        if let Some(end) = forward(&out, assembler.as_mut(), hop).await {
+            return end;
+        }
+    }
+}
+
+/// The next provider frame within `wait`, or `None` as soon as the hop closes.
+async fn next_frame(
+    body: &mut Incoming,
+    tx: &mpsc::Sender<Bytes>,
+    wait: Duration,
+) -> Option<
+    Result<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>, tokio::time::error::Elapsed>,
+> {
+    let closed = tx.closed();
+    let frame = tokio::time::timeout(wait, body.frame());
+    tokio::pin!(closed, frame);
+    std::future::poll_fn(|cx| {
+        if closed.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        frame.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// Hands cleaned bytes on: to the hop, or into the document being assembled.
+async fn forward(out: &[u8], assembler: Option<&mut Assembler>, hop: Hop<'_>) -> Option<End> {
+    if out.is_empty() {
+        return None;
+    }
+    match assembler {
+        Some(assembler) => assembler.stream(out).err().map(|_| End::Broken),
+        None => (!hop.send(Bytes::copy_from_slice(out)).await).then_some(End::HopLost),
+    }
+}
+
+/// The provider closed cleanly: an unterminated last event is completed and handed on.
+async fn finish(stream: &mut ProxyStream, assembler: Option<&mut Assembler>, hop: Hop<'_>) -> End {
+    let mut out = Vec::new();
+    if stream.finish(&mut out).is_err() {
+        return End::Broken;
+    }
+    forward(&out, assembler, hop).await.unwrap_or(End::Closed)
+}
+
+/// The one `data:` event of a customer who did not stream (C9).
+async fn send_document(assembler: Option<&Assembler>, hop: Hop<'_>) -> End {
+    let Some(assembler) = assembler else { return End::Closed };
+    let mut document = Vec::new();
+    assembler.finish(&mut document);
+    let mut event = Vec::with_capacity(document.len().saturating_add(8));
+    event.extend_from_slice(b"data: ");
+    event.extend_from_slice(&document);
+    event.extend_from_slice(b"\n\n");
+    if hop.send(Bytes::from(event)).await { End::Closed } else { End::HopLost }
+}
+
+fn micros(d: Duration) -> u32 {
+    u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
+}
+
+fn timings(attempt: &Attempt, headers_at: Duration, marks: &Marks, tokens: u32) -> ProxyTimings {
+    let ttft = marks.first_token.map(|first| first.saturating_sub(attempt.verified));
+    let rate = match (marks.first_token, marks.last_token) {
+        (Some(first), Some(last)) if last > first && tokens > 1 => {
+            let span_ms =
+                u64::try_from(last.saturating_sub(first).as_millis()).unwrap_or(u64::MAX).max(1);
+            let after_first = u64::from(tokens.saturating_sub(1));
+            u32::try_from(after_first.saturating_mul(1_000).checked_div(span_ms).unwrap_or(0))
+                .unwrap_or(u32::MAX)
+        }
+        _ => 0,
+    };
+    ProxyTimings {
+        verified_micros: micros(attempt.verified),
+        connected_micros: 0,
+        headers_micros: micros(headers_at),
+        first_token_micros: marks.first_token.map_or(0, micros),
+        provider_status: 200,
+        reused_connection: false,
+        ttft_ms: ttft.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
+        tokens_per_sec: rate,
+    }
+}
+
+/// The report: usage, the provider's model id, whether it ended, and its last finish reason as
+/// written (C8: `"error"` tells the router the generation failed).
+fn meta(
+    totals: &Totals,
+    end: End,
+    timings: ProxyTimings,
+    group: GroupNow,
+    finish: Option<String>,
+) -> Meta {
+    let usage = match totals.usage {
+        Some(Ok(tokens)) => Some(HopUsage {
+            prompt: tokens.prompt(),
+            cached: tokens.cached(),
+            output: tokens.completion(),
+        }),
+        _ => None,
+    };
+    Meta {
+        usage,
+        raw_model: totals.raw_model.map(|m| m.as_str().to_owned()).filter(|m| model_id_ok(m)),
+        // The shared test (a finish reason or [DONE], no error event), a clean close, and not a
+        // generation the provider itself ended with "error" (C8).
+        complete: totals.complete() && end == End::Closed && finish.as_deref() != Some("error"),
+        finish,
+        timings,
+        group,
+    }
+}
+
+/// A provider's model id the hop can carry: bounded, and only the characters model ids use (the
+/// same rule `sn46-meta` and the completion pages check).
+fn model_id_ok(model: &str) -> bool {
+    model.len() <= 128
+        && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
+}
+
+/// The meta line; one without the provider's model id if that id cannot be carried.
+fn meta_line(meta: &Meta) -> Vec<u8> {
+    meta.to_line()
+        .or_else(|_| Meta { raw_model: None, ..meta.clone() }.to_line())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_whole_generation_teaches_the_pool_a_success() {
+        assert_eq!(pool_outcome(End::Closed, true), Outcome::Success);
+        assert_eq!(pool_outcome(End::Closed, false), Outcome::Failed);
+        assert_eq!(pool_outcome(End::HopLost, true), Outcome::Failed);
+        assert_eq!(pool_outcome(End::Broken, false), Outcome::Failed);
+    }
+
+    #[test]
+    fn a_read_never_waits_past_the_stream_lifetime() {
+        assert_eq!(read_wait(true, Duration::ZERO), Some(IDLE));
+        let near_end = LONGEST - Duration::from_secs(5);
+        assert_eq!(read_wait(true, near_end), Some(Duration::from_secs(5)));
+        assert_eq!(read_wait(true, LONGEST), None);
+        assert_eq!(read_wait(false, FIRST_TOKEN_MAX), None);
+        assert_eq!(read_wait(false, Duration::from_secs(50)), Some(Duration::from_secs(10)));
+    }
+
+    #[tokio::test]
+    async fn a_send_to_a_router_that_stopped_reading_gives_up_at_its_limit() {
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(send_within(&tx, Bytes::from_static(b"one"), Duration::from_millis(50)).await);
+        let started = Instant::now();
+        let full = send_within(&tx, Bytes::from_static(b"two"), Duration::from_millis(50)).await;
+        assert!(!full, "the queue is full and nobody reads");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}

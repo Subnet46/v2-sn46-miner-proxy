@@ -262,6 +262,79 @@ fn allowed_reason(quoted: &[u8]) -> bool {
         .any(|reason| sn46_types::json::text_equals(inner, escaped, reason.as_bytes()))
 }
 
+/// Longest finish reason kept (the hop's `sn46-meta` limit).
+pub const FINISH_BYTES_MAX: usize = 32;
+
+/// The last `finish_reason` a provider wrote, as written, when it is one plain lower-case word:
+/// what `sn46-meta` reports, so the router sees a provider's `"error"` (C8) that the customer,
+/// under a forced shape, gets as `"stop"`.
+#[derive(Debug, Default)]
+struct LastFinish {
+    bytes: std::cell::Cell<[u8; FINISH_BYTES_MAX]>,
+    len: std::cell::Cell<u8>,
+    /// What the event being read says, kept apart until the event proves readable: the walker
+    /// reports a finish reason before it has judged the rest of the event (Codex pass 2).
+    staged: std::cell::Cell<Option<([u8; FINISH_BYTES_MAX], u8)>>,
+}
+
+impl LastFinish {
+    /// `written` is the JSON value, quotes included. Decoded first, so `"er\u0072or"` is
+    /// `error` (Codex pass 2); kept only as one plain lower-case word.
+    fn note(&self, written: &[u8]) {
+        let inner = written.strip_prefix(b"\"").and_then(|w| w.strip_suffix(b"\"")).unwrap_or(&[]);
+        let mut word = [0u8; FINISH_BYTES_MAX];
+        let len = decode_word(inner, &mut word).unwrap_or(0);
+        self.staged.set(Some((word, u8::try_from(len).unwrap_or(0))));
+    }
+
+    /// The event was readable: what it said becomes the last finish reason.
+    fn commit(&self) {
+        if let Some((bytes, len)) = self.staged.take() {
+            self.bytes.set(bytes);
+            self.len.set(len);
+        }
+    }
+
+    /// The event was dropped as unreadable: what it said is forgotten.
+    fn discard(&self) {
+        self.staged.set(None);
+    }
+
+    fn get(&self) -> Option<String> {
+        let len = usize::from(self.len.get());
+        let bytes = self.bytes.get();
+        let word = bytes.get(..len).filter(|w| !w.is_empty())?;
+        std::str::from_utf8(word).ok().map(str::to_owned)
+    }
+}
+
+/// A JSON string's content decoded into `out` when it is one plain word of lower-case ASCII
+/// letters and `_` (escapes `\uXXXX` included); its length, or `None` for anything else.
+fn decode_word(inner: &[u8], out: &mut [u8; FINISH_BYTES_MAX]) -> Option<usize> {
+    let mut len = 0usize;
+    let mut at = 0usize;
+    while at < inner.len() {
+        let byte = *inner.get(at)?;
+        let (decoded, step) = if byte == b'\\' {
+            if inner.get(at.checked_add(1)?) != Some(&b'u') {
+                return None;
+            }
+            let hex = inner.get(at.checked_add(2)?..at.checked_add(6)?)?;
+            let code = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+            (u8::try_from(code).ok()?, 6)
+        } else {
+            (byte, 1)
+        };
+        if !(decoded.is_ascii_lowercase() || decoded == b'_') {
+            return None;
+        }
+        *out.get_mut(len)? = decoded;
+        len = len.checked_add(1)?;
+        at = at.checked_add(step)?;
+    }
+    (len > 0).then_some(len)
+}
+
 /// Copies the source to the output, leaving out or replacing the ranges the walker reports.
 struct Writer<'a> {
     rules: &'static [StripRule],
@@ -276,6 +349,7 @@ struct Writer<'a> {
     /// How much of `source` has been written.
     done: usize,
     out: &'a mut Vec<u8>,
+    last_finish: &'a LastFinish,
 }
 
 impl Writer<'_> {
@@ -326,11 +400,12 @@ impl Editor for Writer<'_> {
         }
     }
     fn finish_reason(&mut self, value: Range<usize>) {
+        let start = self.base.saturating_add(value.start);
+        let end = self.base.saturating_add(value.end);
+        self.last_finish.note(self.source.get(start..end).unwrap_or(&[]));
         if self.object_value.is_empty() {
             return;
         }
-        let start = self.base.saturating_add(value.start);
-        let end = self.base.saturating_add(value.end);
         if !allowed_reason(self.source.get(start..end).unwrap_or(&[])) {
             self.replace(value, FINISH_OTHER);
         }
@@ -357,6 +432,7 @@ pub struct Cleaner {
     /// `"our-completion-id"`, quotes included; empty: the provider's id stays.
     id_value: Vec<u8>,
     scratch: Vec<u8>,
+    last_finish: LastFinish,
 }
 
 impl std::fmt::Debug for Cleaner {
@@ -400,6 +476,7 @@ impl Cleaner {
             model_value,
             id_value: Vec::new(),
             scratch: Vec::new(),
+            last_finish: LastFinish::default(),
         };
         let cut = |scope, key: &str| {
             listed(config.strip, scope, key.as_bytes())
@@ -452,6 +529,18 @@ impl Cleaner {
         }
     }
 
+    /// The last `finish_reason` the provider wrote in this answer, as written, when it is a plain
+    /// lower-case word (at most [`FINISH_BYTES_MAX`] bytes); `None` before one or for any other.
+    pub fn last_finish(&self) -> Option<String> {
+        self.last_finish.get()
+    }
+
+    /// The next answer starts without a finish reason.
+    pub(crate) fn clear_finish(&mut self) {
+        self.last_finish.len.set(0);
+        self.last_finish.discard();
+    }
+
     pub fn debug_check(&self) {
         debug_assert!(self.model_value.len() >= 3);
         debug_assert_eq!(self.model_value.first(), Some(&b'"'));
@@ -482,10 +571,17 @@ impl Cleaner {
             base: data.start.saturating_add(lead),
             done: 0,
             out,
+            last_finish: &self.last_finish,
         };
+        self.last_finish.discard();
         let (verdict, offset) = classify::read(text, &mut writer);
         debug_assert_eq!(offset, lead);
         writer.finish();
+        if verdict.unreadable {
+            self.last_finish.discard();
+        } else {
+            self.last_finish.commit();
+        }
         let dropped = if verdict.unreadable {
             Some(Dropped::Unreadable)
         } else if verdict.signal == Signal::Error {

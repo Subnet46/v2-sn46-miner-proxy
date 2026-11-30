@@ -13,6 +13,9 @@
 //! | `SN46_FAKE_CUT_PERCENT` | 0 | share whose stream stops halfway, without finish or usage |
 //! | `SN46_FAKE_KEY` | any | when set, any other bearer key gets 401 |
 //! | `SN46_FAKE_MODEL` | `deepseek-v4.1-flash-1017` | the model id it answers with |
+//! | `SN46_FAKE_FINISH` | `length` | last `finish_reason`; `error` for C8, `none` for null |
+//! | `SN46_FAKE_HEADERS_MS` | 0 | wait before the response headers |
+//! | `SN46_FAKE_USAGE_MS` | 0 | wait between the last token and the usage chunk |
 //!
 //! Prompt tokens are the body's bytes divided by four.
 
@@ -43,6 +46,9 @@ struct Settings {
     cut_percent: u64,
     key: Option<String>,
     model: String,
+    finish: String,
+    headers_ms: u64,
+    usage_ms: u64,
 }
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -62,6 +68,9 @@ impl Settings {
             key: std::env::var("SN46_FAKE_KEY").ok(),
             model: std::env::var("SN46_FAKE_MODEL")
                 .unwrap_or_else(|_| "deepseek-v4.1-flash-1017".to_owned()),
+            finish: std::env::var("SN46_FAKE_FINISH").unwrap_or_else(|_| "length".to_owned()),
+            headers_ms: var("SN46_FAKE_HEADERS_MS", 0),
+            usage_ms: var("SN46_FAKE_USAGE_MS", 0),
         }
     }
 }
@@ -134,6 +143,7 @@ async fn answer(settings: &Settings, request: Request<Incoming>) -> Response<Bod
     let tokens = u64::from(settings.tokens).min(limit).max(1);
     let cut = roll >= 100u64.saturating_sub(settings.cut_percent);
     let prompt = u64::try_from(body.len() / 4).unwrap_or(u64::MAX).max(1);
+    tokio::time::sleep(Duration::from_millis(settings.headers_ms)).await;
     stream(settings.clone(), tokens, prompt, cut)
 }
 
@@ -144,12 +154,20 @@ fn stream(settings: Settings, tokens: u64, prompt: u64, cut: bool) -> Response<B
         let sent = if cut { tokens / 2 } else { tokens };
         for i in 0..sent {
             let last = !cut && i + 1 == tokens;
-            let finish = if last { r#""length""# } else { "null" };
-            let chunk = format!(
-                "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\
-                 \"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i} \"}},\"finish_reason\":{finish}}}]}}\n\n",
+            let finish = if last && settings.finish != "none" {
+                format!("\"{}\"", settings.finish)
+            } else {
+                "null".to_owned()
+            };
+            let head = format!(
+                "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",",
                 settings.model
             );
+            let choice = format!(
+                "\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i} \"}},\
+                 \"finish_reason\":{finish}}}]}}\n\n"
+            );
+            let chunk = head + &choice;
             if tx.send(Bytes::from(chunk)).await.is_err() {
                 return;
             }
@@ -158,12 +176,13 @@ fn stream(settings: Settings, tokens: u64, prompt: u64, cut: bool) -> Response<B
         if cut {
             return;
         }
+        tokio::time::sleep(Duration::from_millis(settings.usage_ms)).await;
+        let total = prompt + tokens;
         let usage = format!(
-            "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[],\
-             \"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{tokens},\"total_tokens\":{}}}}}\n\n\
-             data: [DONE]\n\n",
-            settings.model,
-            prompt + tokens
+            "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\
+             \"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt},\
+             \"completion_tokens\":{tokens},\"total_tokens\":{total}}}}}\n\ndata: [DONE]\n\n",
+            settings.model
         );
         let _ = tx.send(Bytes::from(usage)).await;
     });

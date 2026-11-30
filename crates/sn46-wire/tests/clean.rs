@@ -907,3 +907,26 @@ fn a_cleaner_never_prints_customer_text() {
     let shown = format!("{proxy:?}");
     assert!(!shown.contains("secret") && !shown.contains("115, 101, 99"), "{shown}");
 }
+
+#[test]
+fn an_escaped_error_finish_reason_is_read_as_error() {
+    let (_, stream) = run(
+        concat!(r#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":"error"}]}"#, "\n\n")
+            .as_bytes(),
+        &[],
+        false,
+    );
+    assert_eq!(stream.cleaner().last_finish().as_deref(), Some("error"));
+}
+
+#[test]
+fn an_unreadable_event_does_not_change_the_remembered_finish_reason() {
+    let input = concat!(
+        r#"data: {"choices":[{"delta":{},"finish_reason":"error"}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"finish_reason":"stop","delta":7}]}"#,
+        "\n\n"
+    );
+    let (_, stream) = run(input.as_bytes(), &[], false);
+    assert_eq!(stream.cleaner().last_finish().as_deref(), Some("error"));
+}

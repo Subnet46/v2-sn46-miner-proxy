@@ -19,12 +19,59 @@ impl Drop for Fake {
     }
 }
 
+/// A port no other child of this test run is given: a counter below the OS's ephemeral range
+/// (32768-60999), offset by the process id so two test processes rarely meet, and checked free.
+/// (Ports from `bind(0)` are released before the child binds them, and two tests running in
+/// parallel were handed the same one.)
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + u16::try_from(std::process::id() % 120).unwrap() * 100;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 100;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// Waits until the child accepts connections on `port`, then checks it still runs: a port another
+/// test took between `free_port` and the child's bind leaves the child exited. True when the child
+/// serves; false when it exited (try another port). Start-up under a busy test run can take
+/// seconds, so it waits up to 30.
+pub fn settled(child: &mut Child, port: u16) -> bool {
+    // Three connects in a row, 50 ms apart, from a child that still runs: listening, and staying.
+    let mut in_a_row = 0;
+    for _ in 0..1_500 {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            in_a_row += 1;
+            if in_a_row == 3 {
+                return matches!(child.try_wait(), Ok(None));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        } else {
+            in_a_row = 0;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    false
 }
 
 /// Starts the fake provider with `vars` and waits until it accepts connections.
 pub fn fake(vars: &[(&str, &str)]) -> Fake {
+    for _ in 0..5 {
+        let mut fake = fake_once(vars);
+        if settled(&mut fake.child, fake.port) {
+            return fake;
+        }
+    }
+    panic!("the fake provider did not start");
+}
+
+fn fake_once(vars: &[(&str, &str)]) -> Fake {
     let port = free_port();
     let mut command = Command::new(env!("CARGO_BIN_EXE_sn46-fake-provider"));
     command.env("SN46_FAKE_LISTEN", format!("127.0.0.1:{port}")).stdout(Stdio::null());
@@ -32,11 +79,57 @@ pub fn fake(vars: &[(&str, &str)]) -> Fake {
         command.env(k, v);
     }
     let child = command.spawn().unwrap();
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
     Fake { child, url: format!("http://127.0.0.1:{port}/v1/chat/completions"), port }
+}
+
+/// A running dev proxy; killed on drop.
+pub struct Proxy {
+    pub child: Child,
+    pub addr: std::net::SocketAddr,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub const HOTKEY: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+
+/// The simulator's socket, when it runs.
+pub fn simulator() -> Option<String> {
+    let dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let socket = format!("{dir}/sn46-dstack-sim/dstack.sock");
+    std::path::Path::new(&socket).exists().then_some(socket)
+}
+
+/// Starts the dev proxy trusting `root_hex`, with `vars` added (keys, fake URL), and waits for it.
+pub fn proxy(root_hex: &str, vars: &[(&str, String)]) -> Proxy {
+    for _ in 0..5 {
+        let mut proxy = proxy_once(root_hex, vars);
+        if settled(&mut proxy.child, proxy.addr.port()) {
+            return proxy;
+        }
+    }
+    panic!("the proxy did not start");
+}
+
+fn proxy_once(root_hex: &str, vars: &[(&str, String)]) -> Proxy {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sn46-proxy"));
+    command
+        .env_clear()
+        .env("SN46_HOTKEY", HOTKEY)
+        .env("SN46_LISTEN", addr.to_string())
+        .env("SN46_DEV_ROOT", root_hex)
+        .env("SN46_DSTACK_SOCKET", simulator().unwrap_or_else(|| "/nonexistent".into()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in vars {
+        command.env(k, v);
+    }
+    let child = command.spawn().unwrap();
+    Proxy { child, addr }
 }

@@ -121,6 +121,10 @@ impl ProxyStream {
         self.cleaning.dropped.get(dropped_slot(reason)).copied().unwrap_or(0)
     }
 
+    pub fn cleaner(&self) -> &Cleaner {
+        &self.cleaning.cleaner
+    }
+
     pub fn cleaner_mut(&mut self) -> &mut Cleaner {
         &mut self.cleaning.cleaner
     }
@@ -144,6 +148,7 @@ impl ProxyStream {
         self.splitter.reset();
         // The last answer's id never reaches the next one (overnight review W4).
         self.cleaning.cleaner.clear_completion_id();
+        self.cleaning.cleaner.clear_finish();
         self.cleaning.totals = Totals::default();
         self.cleaning.dropped = [0; 4];
         self.cleaning.cut_at = None;

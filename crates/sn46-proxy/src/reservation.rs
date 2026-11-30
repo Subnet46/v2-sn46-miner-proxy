@@ -1,0 +1,74 @@
+//! A key chosen for an attempt, held until the call ends. The pool counted it in flight when it
+//! chose it, so every way out must give it back: [`Reservation::finish`] when the call ends, and
+//! `Drop` when the attempt's future is dropped half way (a router resetting its stream while the
+//! provider has not answered yet). Dropped unfinished, the key is released as failed and the
+//! attempt is remembered as `router_gone`, so a recovering router still finds it (Codex pass 1).
+
+use std::sync::Arc;
+
+use sn46_groups::{KeyId, Outcome};
+use sn46_hop::format::CompletionStatus;
+use sn46_types::attest::Envelope;
+use sn46_types::ids::Provider;
+
+use crate::app::App;
+use crate::chat::done;
+use crate::clock;
+use crate::upstream::{Upstream, group_id};
+
+#[derive(Debug)]
+pub struct Reservation {
+    app: Arc<App>,
+    provider: Provider,
+    id: KeyId,
+    envelope: Envelope,
+    open: bool,
+}
+
+impl Reservation {
+    pub fn new(app: Arc<App>, provider: Provider, id: KeyId, envelope: Envelope) -> Self {
+        Self { app, provider, id, envelope, open: true }
+    }
+
+    pub const fn id(&self) -> KeyId {
+        self.id
+    }
+
+    pub fn app(&self) -> &Arc<App> {
+        &self.app
+    }
+
+    /// The upstream the key belongs to.
+    pub fn upstream(&self) -> Option<&Upstream> {
+        self.app.upstream(self.provider)
+    }
+
+    /// The call ended: the pool learns from `outcome`. Remembering the attempt is the caller's.
+    pub fn finish(mut self, outcome: Outcome) {
+        self.open = false;
+        if let Some(up) = self.app.upstream(self.provider) {
+            done(&self.app, up, self.id, outcome);
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        let Some(up) = self.app.upstream(self.provider) else { return };
+        done(&self.app, up, self.id, Outcome::Failed);
+        let served = sn46_recall::Served {
+            provider: self.provider,
+            group: group_id(self.provider, self.id),
+            usage: None,
+            own_output: 0,
+            raw_model: None,
+            status: CompletionStatus::RouterGone,
+            timings: sn46_log::trace::ProxyTimings::default(),
+        };
+        self.app.remember(sn46_recall::entry(&self.envelope, served, clock::now_ms()));
+    }
+}

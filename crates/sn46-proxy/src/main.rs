@@ -44,10 +44,20 @@ async fn start(config: Config) -> Result<(), String> {
     let root = sn46_proxy::trust::root(&config).map_err(|e| format!("trust: {e}"))?;
     let acceptor =
         sn46_proxy::trust::acceptor(key.identity, root).map_err(|e| format!("trust: {e}"))?;
+    let upstreams =
+        sn46_proxy::upstream::upstreams(&config).map_err(|e| format!("providers: {e}"))?;
+    let egress = sn46_proxy::egress::Egress::new().map_err(|e| format!("egress: {e}"))?;
+    let recall = sn46_recall::Recall::new(sn46_proxy::app::RECALL_ENTRIES)
+        .map_err(|e| format!("completion memory: {e}"))?;
     let app = Arc::new(App {
+        upstreams,
+        egress,
+        recall: std::sync::Mutex::new(recall),
+        counters: sn46_proxy::app::Counters::default(),
         root,
         acceptor,
-        snapshot_version: std::sync::atomic::AtomicU64::new(0),
+        snapshot_version: std::sync::Mutex::new(0),
+        budget: sn46_proxy::budget::Budget::new(sn46_proxy::budget::TOTAL_KIB),
         identity: key.identity,
         hotkey: config.hotkey,
         boot_id: u64::from_le_bytes(boot_id),

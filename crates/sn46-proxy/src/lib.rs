@@ -11,14 +11,21 @@
 
 pub mod admit;
 pub mod app;
+pub mod budget;
 pub mod channel;
+pub mod chat;
 pub mod clock;
 pub mod config;
+#[cfg(feature = "dev")]
+pub mod devclient;
 pub mod dstack;
 pub mod egress;
+pub mod pump;
+pub mod reservation;
 pub mod server;
 pub mod tls;
 pub mod trust;
+pub mod upstream;
 
 use std::convert::Infallible;
 
