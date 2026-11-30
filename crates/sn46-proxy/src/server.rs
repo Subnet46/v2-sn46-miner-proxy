@@ -10,8 +10,8 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use sn46_hop::http::{
-    PATH_ATTESTATION, PATH_CHAT, PATH_DELEGATION, PATH_SNAPSHOT, chain_from_bytes, hex,
-    report_data, unhex,
+    PATH_ATTESTATION, PATH_CHAT, PATH_COMPLETIONS, PATH_DELEGATION, PATH_SNAPSHOT, PATH_STATE,
+    chain_from_bytes, hex, report_data, unhex,
 };
 use sn46_log::events::ProxyEvent;
 use tokio::net::TcpSocket;
@@ -102,6 +102,15 @@ pub async fn route(
         (Method::GET, PATH_ATTESTATION) => attestation(app, request.uri().query()).await,
         (Method::POST, PATH_DELEGATION) => delegation(conn, request.into_body()).await,
         (Method::POST, PATH_SNAPSHOT) => snapshot(app, request.into_body()).await,
+        (Method::GET, PATH_STATE) => crate::memory::state(app),
+        (Method::POST, PATH_COMPLETIONS) => {
+            let chain = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chain;
+            let (parts, body) = request.into_parts();
+            let Some(body) = read_body(body, SMALL_BODY_BYTES_MAX).await else {
+                return status(StatusCode::PAYLOAD_TOO_LARGE);
+            };
+            crate::memory::completions(app, chain, &parts.headers, &body)
+        }
         (Method::POST, PATH_CHAT) => {
             let chain = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chain;
             let (parts, body) = request.into_parts();

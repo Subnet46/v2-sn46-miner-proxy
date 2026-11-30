@@ -67,6 +67,7 @@ async fn start(config: Config) -> Result<(), String> {
     let slots: u32 =
         config.providers.iter().map(|p| u32::try_from(p.keys.len()).unwrap_or(0)).sum();
     app.log(&ProxyEvent::Started { identity: app.identity, slots });
+    tokio::spawn(sn46_proxy::memory::heartbeat(app.clone()));
     server::run(app, server::listen_addr(&config), key.server)
         .await
         .map_err(|e| format!("listener: {e}"))

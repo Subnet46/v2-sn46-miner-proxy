@@ -177,6 +177,23 @@ impl Client {
         Ok(self.send(Method::POST, PATH_SNAPSHOT, &[], Bytes::from(signed)).await?.status)
     }
 
+    pub async fn state(&mut self) -> Result<Option<sn46_hop::format::State>, ClientError> {
+        let answer = self.send(Method::GET, sn46_hop::http::PATH_STATE, &[], Bytes::new()).await?;
+        Ok(sn46_hop::format::State::from_body(&answer.body).ok())
+    }
+
+    /// `POST /v1/completions` with `query` signed by `key`.
+    pub async fn completions(
+        &mut self,
+        key: &SigningKey,
+        query: &sn46_hop::format::CompletionsQuery,
+    ) -> Result<Answer, ClientError> {
+        let bytes = query.to_bytes();
+        let headers = [(SIGNATURE_HEADER, hex(&key.sign(&bytes)))];
+        let path = sn46_hop::http::PATH_COMPLETIONS;
+        self.send(Method::POST, path, &headers, Bytes::copy_from_slice(&bytes)).await
+    }
+
     /// One attempt: `envelope` signed by `key`, with `body`.
     pub async fn attempt(
         &mut self,
