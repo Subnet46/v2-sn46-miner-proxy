@@ -300,6 +300,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sn46-recall"
+version = "0.0.0"
+dependencies = [
+ "sn46-hop",
+ "sn46-log",
+ "sn46-types",
+ "thiserror",
+]
+
+[[package]]
 name = "sn46-types"
 version = "0.0.0"
 source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=3d6db63f33901d00a2947f07bcbf4f98a5347179#3d6db63f33901d00a2947f07bcbf4f98a5347179"
