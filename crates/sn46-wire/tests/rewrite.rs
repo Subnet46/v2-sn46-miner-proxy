@@ -551,11 +551,14 @@ fn a_rewrite_cannot_be_built_from_unsafe_settings() {
     let long = "k".repeat(64);
     assert_eq!(build(UP, &[long.as_str()]), Err(RewriteConfigError::BadRemoveKey));
     // A key we write or guard cannot also be on the remove list, nor can a look-alike of one.
-    for key in ["model", "messages", "max_tokens", "stream", "n", "Model", "max-tokens", "USER_"] {
+    for key in ["model", "messages", "max_tokens", "stream", "n", "Model", "max-tokens"] {
         let list = ["user", key];
         assert_eq!(build(UP, &list), Err(RewriteConfigError::ReservedRemoveKey), "{key}");
     }
     assert_eq!(build(UP, &["user", "user", "thinking"]), Ok(()));
+    // Another spelling of a remove key is no reserved key: it is dropped already, as a look-alike.
+    assert_eq!(build(UP, &["user", "USER_"]), Ok(()));
+    assert_eq!(build(UP, &["Thinking"]), Ok(()));
     let many: Vec<String> = (0..65).map(|i| format!("k{i}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     assert_eq!(build(UP, &many), Err(RewriteConfigError::TooManyKeys));

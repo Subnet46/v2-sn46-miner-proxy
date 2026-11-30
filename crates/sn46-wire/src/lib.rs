@@ -1,26 +1,22 @@
 //! DRAFT for review: the bytes on the hot path of SN46 v2.
 //!
-//! Four pure pieces, no I/O, no allocation per event (experiment M):
+//! Pure pieces, no I/O, no allocation per event (experiment M). The SSE splitter and the event
+//! classifier live in `sn46-hop`, because the router reads the same events (ADR 0013); they are
+//! re-exported here as [`sse`] and [`classify`].
 //!
-//! - [`sse`]: an incremental server-sent-events splitter. Bytes in, in any chunking; whole events
-//!   out, borrowed from the chunk when they lie in it.
-//! - [`classify`]: what one event means (token, terminal, error, done), its usage counts as
-//!   [`sn46_types::units::Tokens`], the provider's model id and the text lengths, in one strict
-//!   pass.
 //! - [`rewrite`]: the single rewrite of a request body for a provider, as a byte-range splice of
 //!   the top-level object.
 //! - [`clean`]: the response cleaner, as byte-range edits found by the same strict pass.
 //!
-//! [`stream`] puts the first, second and fourth together for the router ([`stream::Tap`]) and
-//! the proxy ([`stream::ProxyStream`]).
+//! [`stream`] puts the splitter, the classifier and the cleaner together for the proxy
+//! ([`stream::ProxyStream`]).
 //!
 //! Every corner case found while building this, the rule chosen for it and the test that pins it
 //! are in `campaigns/v2-prototype-20261126/corner-cases-wire.md`.
 #![forbid(unsafe_code)]
 
-pub mod classify;
 pub mod clean;
-mod json;
 pub mod rewrite;
-pub mod sse;
 pub mod stream;
+
+pub use sn46_hop::{classify, sse};

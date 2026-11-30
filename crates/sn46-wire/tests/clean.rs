@@ -1,12 +1,14 @@
 //! The response cleaner's and the pipeline's corner cases, one named test each. The table in
 //! `campaigns/v2-prototype-20261126/corner-cases-wire.md` points here.
 
+use sn46_hop::tap::Tap;
+use sn46_types::upstream::{ModelCheck, UsageReport};
 use sn46_wire::classify::{Scope, Signal, UsageError};
 use sn46_wire::clean::{
     CleanConfig, CleanConfigError, Cleaner, Dropped, Emitted, OPENAI_FIELDS, StripRule,
 };
 use sn46_wire::sse::{EVENT_BYTES_MAX, SplitError};
-use sn46_wire::stream::{ModelSeen, ProxyStream, Tap, Totals};
+use sn46_wire::stream::{ProxyStream, Totals};
 
 const PUBLIC: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 const UPSTREAM: &str = "deepseek-v4.1-flash-1017";
@@ -189,7 +191,7 @@ fn a_stripped_member_is_still_read_before_it_is_cut() {
     let (out, proxy) = run(event(json).as_bytes(), ALL, false);
     assert_eq!(out, event("{}"));
     let totals = proxy.totals();
-    assert_eq!((totals.tokens, totals.terminal, totals.model), (1, true, ModelSeen::Expected));
+    assert_eq!((totals.tokens, totals.terminal, totals.model), (1, true, ModelCheck::Expected));
     assert!(matches!(totals.usage, Some(Ok(_))));
 }
 
@@ -218,6 +220,20 @@ fn the_completion_id_is_ours_once_one_is_set() {
     for bad in ["", "a\"b", "a\\b", "a\nb"] {
         assert_eq!(proxy.cleaner_mut().set_completion_id(bad), Err(CleanConfigError::UnsafeId));
     }
+}
+
+#[test]
+fn a_reset_stream_forgets_the_last_answers_completion_id() {
+    let mut proxy = proxy(&[], false);
+    proxy.cleaner_mut().set_completion_id("chatcmpl-first-answer").unwrap();
+    let stream = event(r#"{"id":"provider-id","choices":[]}"#);
+    let mut out = Vec::new();
+    proxy.feed(stream.as_bytes(), &mut out).unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("chatcmpl-first-answer"));
+    proxy.reset();
+    out.clear();
+    proxy.feed(stream.as_bytes(), &mut out).unwrap();
+    assert_eq!(out, stream.as_bytes(), "the next answer never carries the last one's id");
 }
 
 #[test]
@@ -454,8 +470,8 @@ fn the_last_usage_object_of_a_stream_wins() {
     );
     let (_, proxy) = run(stream.as_bytes(), &[], false);
     assert_eq!(proxy.totals().usage, Some(Err(UsageError::NotACount)));
-    let (report, flaw) = proxy.totals().report();
-    assert_eq!((report.usage, flaw), (None, Some(UsageError::NotACount)));
+    let report = proxy.totals().report();
+    assert_eq!(report.usage, UsageReport::Flawed(UsageError::NotACount));
     // Usage in an event that cannot be read is not usage.
     let stream = format!(
         "{}data: {{\"usage\":{{\"prompt_tokens\":99,\"completion_tokens\":1}}}} x\n\n",
@@ -469,29 +485,31 @@ fn the_last_usage_object_of_a_stream_wins() {
 fn the_first_model_id_decides_whether_the_provider_served_what_was_asked() {
     let named = |id: &str| event(&format!(r#"{{"model":"{id}","choices":[]}}"#));
     let seen = |stream: String| run(stream.as_bytes(), &[], false).1.totals().model;
-    assert_eq!(seen(format!("{}{}", named(UPSTREAM), named("other"))), ModelSeen::Expected);
-    assert_eq!(seen(format!("{}{}", named("other"), named(UPSTREAM))), ModelSeen::Other);
-    assert_eq!(seen(event(r#"{"choices":[]}"#)), ModelSeen::Unnamed);
+    assert_eq!(seen(format!("{}{}", named(UPSTREAM), named("other"))), ModelCheck::Expected);
+    assert_eq!(seen(format!("{}{}", named("other"), named(UPSTREAM))), ModelCheck::Other);
+    assert_eq!(seen(event(r#"{"choices":[]}"#)), ModelCheck::Unnamed);
     assert_eq!(
         seen(format!("{}{}", event(r#"{"model":null}"#), named(UPSTREAM))),
-        ModelSeen::Expected
+        ModelCheck::Expected
     );
-    assert_eq!(seen(named("deepseek-v4.1-flash-1017 ")), ModelSeen::Other);
+    assert_eq!(seen(named("deepseek-v4.1-flash-1017 ")), ModelCheck::Other);
     assert_eq!(
         seen(named(r"deepseek-v4\u002e1-flash-1017")),
-        ModelSeen::Expected,
+        ModelCheck::Expected,
         "escapes decode"
     );
-    let (report, _) = run(named("other").as_bytes(), &[], false).1.totals().report();
-    assert!(!report.model_matches);
+    let report = run(named("other").as_bytes(), &[], false).1.totals().report();
+    assert_eq!(report.model, ModelCheck::Other);
+    assert_eq!(report.raw_model.map(|m| m.as_str().to_owned()).as_deref(), Some("other"));
+    let odd = run(named("a b\\\"c").as_bytes(), &[], false).1.totals().report();
+    assert_eq!(odd.raw_model.unwrap().as_str(), "a_b__c", "made safe to log, escapes kept raw");
 }
 
 #[test]
 fn the_report_says_complete_only_for_a_normal_end() {
     let token = event(r#"{"choices":[{"delta":{"content":"hi"}}]}"#);
     let stop = event(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
-    let complete =
-        |stream: String| run(stream.as_bytes(), &[], false).1.totals().report().0.complete;
+    let complete = |stream: String| run(stream.as_bytes(), &[], false).1.totals().report().complete;
     assert!(!complete(token.clone()), "cut after a token");
     assert!(complete(format!("{token}{stop}")));
     assert!(complete(format!("{token}data: [DONE]\n\n")));
@@ -543,7 +561,7 @@ fn the_router_tap_reads_what_the_proxy_wrote() {
     tap.finish(|verdict| signals.push(verdict.signal)).unwrap();
     assert_eq!(signals, [Signal::Token, Signal::Terminal, Signal::Terminal, Signal::Done]);
     let (ours, theirs) = (tap.totals(), proxy.totals());
-    assert_eq!(ours.model, ModelSeen::Expected, "the customer sees the public id");
+    assert_eq!(ours.model, ModelCheck::Expected, "the customer sees the public id");
     assert_eq!((ours.visible_chars, ours.reasoning_chars), (5, 3));
     assert_eq!(
         (ours.tokens, ours.done, ours.terminal),

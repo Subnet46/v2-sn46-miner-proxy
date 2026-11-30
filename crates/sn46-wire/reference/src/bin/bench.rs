@@ -15,7 +15,8 @@ use sn46_wire::classify::Scope;
 use sn46_wire::clean::{CleanConfig, Cleaner, StripRule};
 use sn46_wire::rewrite::{LimitKey, Outgoing, ROUTING_KEYS, Rewrite, RewriteConfig};
 use sn46_wire::sse::{EVENT_BYTES_MAX, Splitter};
-use sn46_wire::stream::{ProxyStream, Tap};
+use sn46_hop::tap::Tap;
+use sn46_wire::stream::ProxyStream;
 
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);

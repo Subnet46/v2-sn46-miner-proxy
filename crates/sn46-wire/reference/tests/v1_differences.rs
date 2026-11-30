@@ -24,10 +24,11 @@ fn v1_cleaned(stream: &str) -> String {
 }
 
 /// v1's usage meter over one line (its regex cleaner, which the v1 decoders report usage from).
-fn v1_usage(line: &str) -> Option<(u64, u64, u64)> {
+/// v1 (2f45fad) reads prompt and completion only; it never reads cached tokens.
+fn v1_usage(line: &str) -> Option<(u64, u64)> {
     let mut cleaner = V1Cleaner::new(|l| l, Models { public: mine::PUBLIC, upstream: UP });
     cleaner.push(format!("{line}\n").as_bytes());
-    cleaner.usage().map(|u| (u.prompt, u.completion, u.cached))
+    cleaner.usage().map(|u| (u.prompt, u.completion))
 }
 
 fn our_usage(data: &str) -> UsageSeen {
@@ -106,15 +107,15 @@ fn classifier_nesting_beyond_the_limit_is_unreadable() {
 #[test]
 fn usage_a_usage_object_nested_elsewhere_is_not_the_usage() {
     let line = r#"data: {"choices":[],"vendor":{"usage":{"prompt_tokens":999,"completion_tokens":999}}}"#;
-    assert_eq!(v1_usage(line), Some((999, 999, 0)), "v1's regex meter reads the text, wherever it is");
+    assert_eq!(v1_usage(line), Some((999, 999)), "v1's regex meter reads the text, wherever it is");
     assert_eq!(our_usage(&line[6..]), UsageSeen::Absent);
 }
 
 #[test]
 fn usage_counts_that_are_not_integers_are_errors_not_prefixes() {
     let line = |prompt: &str| format!(r#"data: {{"choices":[],"usage":{{"prompt_tokens":{prompt},"completion_tokens":2}}}}"#);
-    assert_eq!(v1_usage(&line("1.5")), Some((1, 2, 0)), "v1 reads the digits before the point");
-    assert_eq!(v1_usage(&line("7e3")), Some((7, 2, 0)), "and before the exponent");
+    assert_eq!(v1_usage(&line("1.5")), Some((1, 2)), "v1 reads the digits before the point");
+    assert_eq!(v1_usage(&line("7e3")), Some((7, 2)), "and before the exponent");
     assert_eq!(v1_usage(&line("-1")), None, "and silently reads nothing for a negative count");
     assert_eq!(v1_usage(&line("18446744073709551616")), None);
     for bad in ["1.5", "7e3", "-1", "18446744073709551616"] {
@@ -125,13 +126,13 @@ fn usage_counts_that_are_not_integers_are_errors_not_prefixes() {
 #[test]
 fn usage_impossible_and_ambiguous_counts_are_errors() {
     let above = r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":11}}}"#;
-    assert_eq!(v1_usage(above), Some((10, 2, 11)), "v1 reports more cached tokens than prompt tokens");
+    assert_eq!(v1_usage(above), Some((10, 2)), "v1 ignores cached tokens, impossible or not");
     assert!(matches!(our_usage(&above[6..]), UsageSeen::Object(Err(UsageError::Impossible(_)))));
     let twice = r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens":99}}"#;
-    assert_eq!(v1_usage(twice), Some((10, 2, 0)), "v1 takes the first; a last-wins reader bills 99");
+    assert_eq!(v1_usage(twice), Some((10, 2)), "v1 takes the first; a last-wins reader bills 99");
     assert_eq!(our_usage(&twice[6..]), UsageSeen::Object(Err(UsageError::Duplicate)));
     let differ = r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_cache_hit_tokens":8,"prompt_tokens_details":{"cached_tokens":0}}}"#;
-    assert_eq!(v1_usage(differ), Some((10, 2, 8)), "v1 takes whichever spelling comes first in the text");
+    assert_eq!(v1_usage(differ), Some((10, 2)), "v1 ignores both cached spellings");
     assert_eq!(our_usage(&differ[6..]), UsageSeen::Object(Err(UsageError::CachedDisagree { standard: 0, vendor: 8 })));
 }
 

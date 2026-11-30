@@ -109,14 +109,14 @@ pub(crate) fn json_plain(text: &str) -> bool {
         && text.bytes().all(|byte| matches!(byte, 0x20..=0x7E) && byte != b'"' && byte != b'\\')
 }
 
-fn quoted(text: &str) -> Vec<u8> {
+/// `"text"` into `value`, cleared first.
+fn quote_into(text: &str, value: &mut Vec<u8>) {
     debug_assert!(json_plain(text));
-    let mut value = Vec::with_capacity(text.len().saturating_add(2));
+    value.clear();
     value.push(b'"');
     value.extend_from_slice(text.as_bytes());
     value.push(b'"');
     debug_assert_eq!(value.len(), text.len().saturating_add(2));
-    value
 }
 
 /// The fields of an OpenAI chat completion and its chunks, by scope: a `keep_only` list to start
@@ -232,15 +232,17 @@ impl Cleaner {
             return Err(CleanConfigError::BadRule);
         }
         for rule in config.strip.iter().chain(kept) {
-            if rule.key.is_empty() || rule.key.len() >= crate::json::KEY_BYTES_MAX {
+            if rule.key.is_empty() || rule.key.len() >= sn46_types::json::KEY_BYTES_MAX {
                 return Err(CleanConfigError::BadRule);
             }
         }
+        let mut model_value = Vec::with_capacity(config.public_model.len().saturating_add(2));
+        quote_into(config.public_model, &mut model_value);
         let cleaner = Self {
             rules: config.strip,
             keep_only: config.keep_only,
             keep_comments: config.keep_comments,
-            model_value: quoted(config.public_model),
+            model_value,
             id_value: Vec::new(),
             scratch: Vec::new(),
         };
@@ -249,17 +251,19 @@ impl Cleaner {
     }
 
     /// The completion id every top-level `id` gets from now on: one per answer, the same in all
-    /// its events. Until one is set the provider's id passes.
+    /// its events, until the stream is reset. Until one is set the provider's id passes.
     pub fn set_completion_id(&mut self, id: &str) -> Result<(), CleanConfigError> {
         if !json_plain(id) {
             return Err(CleanConfigError::UnsafeId);
         }
-        self.id_value.clear();
-        self.id_value.push(b'"');
-        self.id_value.extend_from_slice(id.as_bytes());
-        self.id_value.push(b'"');
+        quote_into(id, &mut self.id_value);
         self.debug_check();
         Ok(())
+    }
+
+    /// The next answer has no completion id until one is set: the provider's passes.
+    pub(crate) fn clear_completion_id(&mut self) {
+        self.id_value.clear();
     }
 
     pub fn debug_check(&self) {
@@ -279,7 +283,7 @@ impl Cleaner {
         out: &mut Vec<u8>,
     ) -> (Verdict<'d>, Emitted) {
         let text = source.get(data.clone()).unwrap_or(&[]);
-        let lead = text.len().saturating_sub(text.trim_ascii_start().len());
+        let (lead, _) = classify::trim_json(text);
         let mark = out.len();
         let mut writer = Writer {
             rules: self.rules,
