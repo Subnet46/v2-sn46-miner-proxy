@@ -35,6 +35,14 @@ if [ -n "$shared" ]; then
   { echo "[patch.\"$URL\"]"
     for c in sn46-types sn46-log sn46-hop; do echo "$c = { path = \"../sn46-shared/crates/$c\" }"; done
   } >> "$out/ctx/src/.cargo/config.toml"
+  # The lock names the pinned git revision; the patch makes those three crates path sources, so
+  # only their `source` lines go (refused below under --locked otherwise). Nothing else may change.
+  cp "$out/ctx/src/Cargo.lock" "$out/lock.pinned"
+  # On the host, with the network (as `cargo vendor` below): a fresh cache may lack the pins.
+  (cd "$out/ctx/src" && cargo update -q -p sn46-types -p sn46-log -p sn46-hop)
+  changed=$(diff "$out/lock.pinned" "$out/ctx/src/Cargo.lock" || true)
+  if grep -v '^< source = "git+' <<< "$changed" | grep -q '^[<>]'
+  then echo "the shared source changes the lock beyond its source lines" >&2; exit 1; fi
 fi
 # Every dependency in the build context; the build itself has no network.
 (cd "$out/ctx/src" && cargo vendor --locked --versioned-dirs ../vendor) >> "$out/ctx/src/.cargo/config.toml"
