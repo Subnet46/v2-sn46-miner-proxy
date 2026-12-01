@@ -26,6 +26,7 @@ pub mod reservation;
 pub mod server;
 pub mod tls;
 pub mod trust;
+pub mod upload;
 pub mod upstream;
 
 use std::convert::Infallible;

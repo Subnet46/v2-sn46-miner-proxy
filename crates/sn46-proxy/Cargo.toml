@@ -38,6 +38,9 @@ hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http2", "http1", "client-legacy"] }
 # The provider client's TLS: rustls on aws-lc-rs, the Mozilla roots bundled, https only (GRILL Q2).
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "webpki-roots"] }
+# Why an attempt's body read ended (issue 07): hyper reports h2's stream reset and its reason
+# only as this error type. Already in the tree through hyper; the same version.
+h2 = "0.4"
 # Bodies: whole ones and frames.
 http-body-util = "0.1"
 bytes = "1"
@@ -50,14 +53,14 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
-sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
-sn46-providers = { git = "ssh://git@github.com/Subnet46/v2-sn46-providers.git", rev = "ed4d958ac1f72ddd6dc64d95993454334e0d4c73" }
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "1997d0271d0ea71a7c429d187f0823c3f5619916" }
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "1997d0271d0ea71a7c429d187f0823c3f5619916" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "1997d0271d0ea71a7c429d187f0823c3f5619916" }
+sn46-providers = { git = "ssh://git@github.com/Subnet46/v2-sn46-providers.git", rev = "3fee5e311c29f7e2f4d474f1d41867effd4e2e16" }
 # Key groups and learned capacity, the completion memory, the rewrite and the cleaner.
 sn46-groups = { git = "ssh://git@github.com/Subnet46/v2-sn46-groups.git", rev = "ce7da8a33ad1884a0edc90258a44407aa2fc4d55" }
-sn46-recall = { git = "ssh://git@github.com/Subnet46/v2-sn46-recall.git", rev = "0881551eb418c434573983b0ac8b6c8ecdba50c7" }
-sn46-wire = { git = "ssh://git@github.com/Subnet46/v2-sn46-wire.git", rev = "76cfcc03f7ed3b15f2dc74921c0fca7edd093c8a" }
+sn46-recall = { git = "ssh://git@github.com/Subnet46/v2-sn46-recall.git", rev = "a5a5bea475fdff1f49f58c7f62c5dbe579f8499a" }
+sn46-wire = { git = "ssh://git@github.com/Subnet46/v2-sn46-wire.git", rev = "33fdc187d2cbad5d7673ceb449d7d7a941dc1f11" }
 # The roots the provider client trusts, compiled in (no system store in the enclave image).
 webpki-roots = "1"
 
