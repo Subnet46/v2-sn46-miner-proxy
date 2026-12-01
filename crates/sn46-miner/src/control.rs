@@ -124,6 +124,11 @@ impl Control {
     pub async fn status(&self, hotkey: &str) -> Result<Vec<u8>, ControlError> {
         self.call("GET", &format!("/v1/miner/{hotkey}"), Vec::new()).await
     }
+
+    /// Control's signed snapshot, as routers read it (for `autoupdate`).
+    pub async fn snapshot(&self) -> Result<Vec<u8>, ControlError> {
+        self.call("GET", "/v1/snapshot", Vec::new()).await
+    }
 }
 
 /// The signed registration of `endpoint` under `nonce`.

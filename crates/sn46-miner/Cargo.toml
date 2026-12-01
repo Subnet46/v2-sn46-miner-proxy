@@ -26,6 +26,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
+# autoupdate's log lines (UpdateEvent), as every v2 service logs.
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
+# autoupdate (ADR 0024): the signed snapshot's release records, checked against the root (ed25519).
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
+
+[features]
+# A dev CLI follows dev proxy releases only; a release CLI never takes one (ADR 0024).
+dev = []
 
 [dev-dependencies]
 # A stand-in control plane for the tests (one that stalls is written byte by byte).

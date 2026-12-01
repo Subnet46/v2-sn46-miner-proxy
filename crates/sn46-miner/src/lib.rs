@@ -5,6 +5,7 @@
 //! about providers is ever sent: the keys stay in the enclave.
 #![forbid(unsafe_code)]
 
+pub mod autoupdate;
 pub mod control;
 pub mod wallet;
 
