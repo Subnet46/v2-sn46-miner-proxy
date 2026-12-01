@@ -114,6 +114,10 @@ async fn state_lists_the_groups_and_the_memory_keeps_complete_and_lost_attempts(
     assert_eq!(status_of(2), Some(CompletionStatus::RouterGone));
     let lost = page.entries.iter().find(|e| e.request == RequestId::from_random(2)).unwrap();
     assert!(lost.own_output < 40, "cancelled before the end: {}", lost.own_output);
+    let line = proxy.logged("AttemptCancelled").unwrap();
+    let ids = format!("rid={} attempt=1 slot=", RequestId::from_random(2));
+    let bytes = format!("stage=answer bytes={} elapsed_ms=", BODY.len());
+    assert!(line.contains(&ids) && line.contains(&bytes), "issue 07: {line}");
     // Another router's query, and a query for another proxy, get nothing.
     let foreign =
         client.completions(&kit.router_key, &query(me, RouterInstance::new(9))).await.unwrap();
@@ -189,6 +193,12 @@ async fn a_router_leaving_before_the_provider_answers_frees_the_key_and_is_remem
     let page = client.completions(&kit.router_key, &query(me, KIT_ROUTER)).await.unwrap();
     let page = CompletionsPage::from_body(&page.body).unwrap();
     assert_eq!(page_status(&page, 4), Some(CompletionStatus::RouterGone));
+    let line = proxy.logged("AttemptCancelled").unwrap();
+    let ids = format!("rid={} attempt=1 slot=", RequestId::from_random(4));
+    let bytes = format!("stage=provider bytes={} elapsed_ms=", BODY.len());
+    assert!(line.contains(&ids) && line.contains(&bytes), "issue 07: {line}");
+    let elapsed_ms: u32 = line.rsplit("elapsed_ms=").next().unwrap().parse().unwrap();
+    assert!((300..3_000).contains(&elapsed_ms), "cancelled after 300 ms: {line}");
 }
 
 #[tokio::test]

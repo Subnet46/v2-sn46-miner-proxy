@@ -85,7 +85,8 @@ pub async fn chat(
             return fault(&ProviderFault { status: 400, message: "unreadable request".into() });
         }
     }
-    let attempt = Attempt { envelope, started, verified };
+    let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    let attempt = Attempt { envelope, started, verified, body_bytes };
     call(app, up, attempt, Bytes::from(rewritten)).await
 }
 
@@ -140,7 +141,7 @@ async fn call(app: &Arc<App>, up: &Upstream, attempt: Attempt, body: Bytes) -> R
         }
     };
     // From here every way out gives the key back, a dropped future included.
-    let reservation = Reservation::new(app.clone(), up.entry.provider, id, attempt.envelope);
+    let reservation = Reservation::new(app.clone(), up.entry.provider, id, attempt);
     let Some(key) = up.key(id) else {
         reservation.finish(Outcome::Failed);
         return fault(&ProviderFault { status: 0, message: "no key".into() });

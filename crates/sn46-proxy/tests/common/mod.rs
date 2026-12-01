@@ -82,16 +82,33 @@ fn fake_once(vars: &[(&str, &str)]) -> Fake {
     Fake { child, url: format!("http://127.0.0.1:{port}/v1/chat/completions"), port }
 }
 
-/// A running dev proxy; killed on drop.
+/// A running dev proxy; killed on drop. Its log lines go to `log`, removed on drop.
 pub struct Proxy {
     pub child: Child,
     pub addr: std::net::SocketAddr,
+    pub log: std::path::PathBuf,
 }
 
 impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
+impl Proxy {
+    /// The first log line with `event=<name>`, waiting up to three seconds for it.
+    pub fn logged(&self, name: &str) -> Option<String> {
+        let field = format!("event={name} ");
+        for _ in 0..300 {
+            let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+            if let Some(line) = text.lines().find(|l| l.contains(&field)) {
+                return Some(line.to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
     }
 }
 
@@ -118,6 +135,8 @@ pub fn proxy(root_hex: &str, vars: &[(&str, String)]) -> Proxy {
 fn proxy_once(root_hex: &str, vars: &[(&str, String)]) -> Proxy {
     let port = free_port();
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let log =
+        std::env::temp_dir().join(format!("sn46-proxy-test-{}-{port}.log", std::process::id()));
     let mut command = Command::new(env!("CARGO_BIN_EXE_sn46-proxy"));
     command
         .env_clear()
@@ -125,11 +144,11 @@ fn proxy_once(root_hex: &str, vars: &[(&str, String)]) -> Proxy {
         .env("SN46_LISTEN", addr.to_string())
         .env("SN46_DEV_ROOT", root_hex)
         .env("SN46_DSTACK_SOCKET", simulator().unwrap_or_else(|| "/nonexistent".into()))
-        .stdout(Stdio::null())
+        .stdout(std::fs::File::create(&log).unwrap())
         .stderr(Stdio::null());
     for (k, v) in vars {
         command.env(k, v);
     }
     let child = command.spawn().unwrap();
-    Proxy { child, addr }
+    Proxy { child, addr, log }
 }
