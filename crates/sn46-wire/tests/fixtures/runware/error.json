@@ -1,8 +1,0 @@
-{
-    "error": {
-        "message": "Invalid request: invalid type: string \"hot\", expected f32 at line 1 column 82",
-        "type": "invalid_request_error",
-        "param": "temperature",
-        "code": "invalid_value"
-    }
-}

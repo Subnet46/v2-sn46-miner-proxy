@@ -1,0 +1,229 @@
+//! `/v1/state`, the completion memory, and an attempt whose hop is lost mid-answer.
+#![cfg(feature = "dev")]
+
+mod common;
+
+use std::time::Duration;
+
+use http_body_util::BodyExt;
+use sn46_groups::KeyId;
+use sn46_hop::format::{CompletionStatus, CompletionsPage, CompletionsQuery, Refused};
+use sn46_hop::http::hex;
+use sn46_hop::kit::{House, KIT_ROUTER, Kit, Seeds, sample_os};
+use sn46_proxy::devclient::{Client, attempt_headers};
+use sn46_proxy::upstream::group_id;
+use sn46_types::attest::{Envelope, Route};
+use sn46_types::ids::{
+    AttemptNo, CustomerId, Payee, Provider, ProxyIdentity, RateVersion, RequestId, RouterInstance,
+    SlotNo, UnixSecs,
+};
+use sn46_types::money::Funding;
+use sn46_types::upstream::Billing;
+
+const BODY: &[u8] =
+    br#"{"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","messages":[],"stream":true}"#;
+
+fn now() -> UnixSecs {
+    sn46_proxy::clock::now_secs()
+}
+
+fn envelope(to: ProxyIdentity, request: u128) -> Envelope {
+    Envelope {
+        destination: to,
+        route: Route::ChatCompletions,
+        request: RequestId::from_random(request),
+        attempt: AttemptNo::FIRST,
+        slot: SlotNo::new(group_id(Provider::Fake, KeyId::new(0).unwrap())).unwrap(),
+        limit_tokens: 64,
+        stream: true,
+        hedge: false,
+        body_sha256: sn46_proxy::devclient::body_hash(BODY),
+        expires_at: UnixSecs::new(now().get() + 30),
+        payee: Payee::House,
+        billing: Billing {
+            customer: CustomerId::new(7),
+            rate: RateVersion::new(1),
+            funding: Funding::Cash,
+            router: KIT_ROUTER,
+            prompt_bound: 40,
+        },
+    }
+}
+
+async fn ready(kit: &Kit, addr: std::net::SocketAddr) -> Client {
+    let mut client = Client::connect(addr).await.unwrap();
+    assert_eq!(client.present(&kit.issuer, &kit.router).await.unwrap(), 204);
+    let house = House {
+        version: 1,
+        now: now(),
+        endpoint: "https://127.0.0.1:8443",
+        providers: &[Provider::Fake],
+        os: sample_os(1),
+        image: [2; 32],
+    };
+    assert_eq!(client.snapshot(kit.house_snapshot(&house).unwrap().to_bytes()).await.unwrap(), 204);
+    client
+}
+
+fn query(to: ProxyIdentity, router: RouterInstance) -> CompletionsQuery {
+    CompletionsQuery {
+        router,
+        since_ms: 0,
+        after: None,
+        destination: to,
+        expires_at: UnixSecs::new(now().get() + 30),
+    }
+}
+
+#[tokio::test]
+async fn state_lists_the_groups_and_the_memory_keeps_complete_and_lost_attempts() {
+    let kit = Kit::new(&Seeds::random().unwrap(), now()).unwrap();
+    let fake = common::fake(&[("SN46_FAKE_TOKENS", "40"), ("SN46_FAKE_TOKEN_MS", "50")]);
+    let vars =
+        [("SN46_KEYS_FAKE", "fake-key-0001".to_owned()), ("SN46_FAKE_URL", fake.url.clone())];
+    let proxy = common::proxy(&hex(&kit.root_public()), &vars);
+    let mut client = ready(&kit, proxy.addr).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!(state.groups.len(), 1);
+    assert_eq!(state.groups[0].provider, Provider::Fake);
+    assert_eq!(state.groups[0].id, group_id(Provider::Fake, KeyId::new(0).unwrap()));
+    assert_eq!(state.hotkey.map(|h| h.to_string()).as_deref(), Some(common::HOTKEY));
+    // One whole answer.
+    assert_eq!(client.attempt(&kit.router_key, &envelope(me, 1), BODY).await.unwrap().status, 200);
+    // One the router walks away from after the first bytes: its connection closes mid-answer.
+    let mut leaving = Client::connect(proxy.addr).await.unwrap();
+    assert_eq!(leaving.present(&kit.issuer, &kit.router).await.unwrap(), 204);
+    let headers = attempt_headers(&kit.router_key, &envelope(me, 2));
+    let (status, mut body) = leaving
+        .open(sn46_hop::http::PATH_CHAT, &headers, bytes::Bytes::from_static(BODY))
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    let _ = body.frame().await;
+    drop(body);
+    drop(leaving);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let page = client.completions(&kit.router_key, &query(me, KIT_ROUTER)).await.unwrap();
+    assert_eq!(page.status, 200);
+    let page = CompletionsPage::from_body(&page.body).unwrap();
+    let status_of = |request: u128| {
+        page.entries.iter().find(|e| e.request == RequestId::from_random(request)).map(|e| e.status)
+    };
+    assert_eq!(status_of(1), Some(CompletionStatus::Complete));
+    assert_eq!(status_of(2), Some(CompletionStatus::RouterGone));
+    let lost = page.entries.iter().find(|e| e.request == RequestId::from_random(2)).unwrap();
+    assert!(lost.own_output < 40, "cancelled before the end: {}", lost.own_output);
+    // Another router's query, and a query for another proxy, get nothing.
+    let foreign =
+        client.completions(&kit.router_key, &query(me, RouterInstance::new(9))).await.unwrap();
+    assert!(matches!(Refused::from_body(&foreign.body), Ok(Refused::Envelope { .. })));
+    let elsewhere =
+        client.completions(&kit.router_key, &query(ProxyIdentity([3; 32]), KIT_ROUTER)).await;
+    assert!(matches!(Refused::from_body(&elsewhere.unwrap().body), Ok(Refused::Envelope { .. })));
+}
+
+#[tokio::test]
+async fn a_router_leaving_a_json_attempt_before_any_token_is_noticed_at_once() {
+    let kit = Kit::new(&Seeds::random().unwrap(), now()).unwrap();
+    // The provider takes a minute and a half to its first token.
+    let fake = common::fake(&[("SN46_FAKE_TTFT_MS", "90000")]);
+    let vars =
+        [("SN46_KEYS_FAKE", "fake-key-0001".to_owned()), ("SN46_FAKE_URL", fake.url.clone())];
+    let proxy = common::proxy(&hex(&kit.root_public()), &vars);
+    let mut client = ready(&kit, proxy.addr).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let mut leaving = Client::connect(proxy.addr).await.unwrap();
+    assert_eq!(leaving.present(&kit.issuer, &kit.router).await.unwrap(), 204);
+    let json = Envelope { stream: false, ..envelope(me, 3) };
+    let headers = attempt_headers(&kit.router_key, &json);
+    let (status, body) = leaving
+        .open(sn46_hop::http::PATH_CHAT, &headers, bytes::Bytes::from_static(BODY))
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(body);
+    drop(leaving);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let page = client.completions(&kit.router_key, &query(me, KIT_ROUTER)).await.unwrap();
+    let page = CompletionsPage::from_body(&page.body).unwrap();
+    let entry = page.entries.iter().find(|e| e.request == RequestId::from_random(3));
+    assert_eq!(entry.map(|e| e.status), Some(CompletionStatus::RouterGone), "{page:?}");
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!(state.groups[0].in_flight, 0, "the group's slot is free again");
+}
+
+fn page_status(page: &CompletionsPage, request: u128) -> Option<CompletionStatus> {
+    page.entries.iter().find(|e| e.request == RequestId::from_random(request)).map(|e| e.status)
+}
+
+async fn setup(fake_vars: &[(&str, &str)]) -> (Kit, common::Fake, common::Proxy, Client) {
+    let kit = Kit::new(&Seeds::random().unwrap(), now()).unwrap();
+    let fake = common::fake(fake_vars);
+    let vars =
+        [("SN46_KEYS_FAKE", "fake-key-0001".to_owned()), ("SN46_FAKE_URL", fake.url.clone())];
+    let proxy = common::proxy(&hex(&kit.root_public()), &vars);
+    let client = ready(&kit, proxy.addr).await;
+    (kit, fake, proxy, client)
+}
+
+#[tokio::test]
+async fn a_router_leaving_before_the_provider_answers_frees_the_key_and_is_remembered() {
+    // The provider takes three seconds to its headers; the router gives up after a third of one.
+    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_HEADERS_MS", "3000")]).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let mut leaving = Client::connect(proxy.addr).await.unwrap();
+    assert_eq!(leaving.present(&kit.issuer, &kit.router).await.unwrap(), 204);
+    let headers = attempt_headers(&kit.router_key, &envelope(me, 4));
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(300),
+        leaving.open(sn46_hop::http::PATH_CHAT, &headers, bytes::Bytes::from_static(BODY)),
+    )
+    .await;
+    assert!(gave_up.is_err(), "no headers within 300 ms");
+    drop(leaving);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!(state.groups[0].in_flight, 0, "the key's slot came back");
+    let page = client.completions(&kit.router_key, &query(me, KIT_ROUTER)).await.unwrap();
+    let page = CompletionsPage::from_body(&page.body).unwrap();
+    assert_eq!(page_status(&page, 4), Some(CompletionStatus::RouterGone));
+}
+
+#[tokio::test]
+async fn a_cut_or_errored_generation_is_remembered_as_failed() {
+    for (vars, request) in [
+        (&[("SN46_FAKE_CUT_PERCENT", "100"), ("SN46_FAKE_TOKEN_MS", "1")][..], 5u128),
+        (&[("SN46_FAKE_FINISH", "error"), ("SN46_FAKE_TOKEN_MS", "1")][..], 6u128),
+    ] {
+        let (kit, _fake, _proxy, mut client) = setup(vars).await;
+        let me = ProxyIdentity(client.peer_spki);
+        let answer = client.attempt(&kit.router_key, &envelope(me, request), BODY).await.unwrap();
+        let meta = sn46_proxy::devclient::read_hop(&answer.body).meta.unwrap();
+        assert!(!meta.complete, "{vars:?}: not a whole generation");
+        let page = client.completions(&kit.router_key, &query(me, KIT_ROUTER)).await.unwrap();
+        let page = CompletionsPage::from_body(&page.body).unwrap();
+        assert_eq!(page_status(&page, request), Some(CompletionStatus::Failed), "{vars:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stream_ended_by_done_without_a_finish_reason_is_complete_and_rated_by_its_tokens() {
+    // Ten tokens 10 ms apart, no finish reason, the usage a second and a half later, then [DONE].
+    let vars =
+        [("SN46_FAKE_FINISH", "none"), ("SN46_FAKE_TOKENS", "10"), ("SN46_FAKE_USAGE_MS", "1500")];
+    let (kit, _fake, _proxy, mut client) = setup(&vars).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let answer = client.attempt(&kit.router_key, &envelope(me, 7), BODY).await.unwrap();
+    let meta = sn46_proxy::devclient::read_hop(&answer.body).meta.unwrap();
+    assert!(meta.complete, "[DONE] ends a generation (Totals::complete)");
+    assert!(
+        meta.timings.tokens_per_sec > 30,
+        "rated by its tokens: {}",
+        meta.timings.tokens_per_sec
+    );
+    let page = client.completions(&kit.router_key, &query(me, KIT_ROUTER)).await.unwrap();
+    let page = CompletionsPage::from_body(&page.body).unwrap();
+    assert_eq!(page_status(&page, 7), Some(CompletionStatus::Complete));
+}
