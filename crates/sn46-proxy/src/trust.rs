@@ -17,11 +17,18 @@ pub const FLEET_ROOT_HEX: Option<&str> = option_env!("SN46_FLEET_ROOT");
 
 /// Acceptor shards: concurrent requests rarely wait on one another.
 pub const SHARDS: usize = 16;
-/// The replay cache's whole memory (P0 §1: peak rate × 60 s × 24 bytes; 64 MiB carries about
-/// 46,000 envelopes a second at a 60 s lifetime with the cache's load limit).
+/// The replay cache's whole memory (P0 §1: peak rate × lifetime × 24 bytes; 64 MiB carries about
+/// 39,000 envelopes a second at the 70 s [`LIFETIME_MAX_SECS`] with the cache's load limit).
 pub const REPLAY_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
-/// The longest envelope lifetime accepted (P0 §1).
-pub const LIFETIME_MAX_SECS: u32 = 60;
+/// How long a router's envelope is valid: P0 §1's longest, 60 s (Niki, 1 Dec, issue 06), so
+/// concurrent 12 MiB bodies over Phala's hop can upload and still be admitted.
+pub const ENVELOPE_LIFE_SECS: u32 = 60;
+/// How far this enclave's clock may run behind the router's. A router signs `expires_at` as its
+/// now plus [`ENVELOPE_LIFE_SECS`]; without an allowance a proxy one second behind would refuse
+/// every envelope as too far ahead.
+pub const CLOCK_SKEW_SECS: u32 = 10;
+/// The longest lifetime accepted, as seen on this clock: P0 §1's 60 s plus the skew allowance.
+pub const LIFETIME_MAX_SECS: u32 = ENVELOPE_LIFE_SECS + CLOCK_SKEW_SECS;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TrustError {

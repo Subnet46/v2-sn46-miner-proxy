@@ -61,3 +61,7 @@ sn46-wire = { git = "ssh://git@github.com/Subnet46/v2-sn46-wire.git", rev = "76c
 # The roots the provider client trusts, compiled in (no system store in the enclave image).
 webpki-roots = "1"
 
+
+[dev-dependencies]
+# Paused time: the upload-deadline test runs a 45 s upload at once.
+tokio = { version = "1", features = ["test-util"] }

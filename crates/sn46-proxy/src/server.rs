@@ -138,11 +138,17 @@ pub fn json(status_code: StatusCode, body: Vec<u8>) -> Response<Body> {
 }
 
 /// How long a peer may take to send a whole body: a stalled upload gives back what it holds
-/// (Codex pass 2).
-pub const UPLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// (Codex pass 2). The envelope's life: the envelope is checked once the body is read, and one
+/// read longer than that would be refused as expired anyway.
+pub const UPLOAD_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(crate::trust::ENVELOPE_LIFE_SECS as u64);
 
-/// The whole body, at most `max` bytes.
-pub async fn read_body(body: Incoming, max: usize) -> Option<Bytes> {
+/// The whole body, at most `max` bytes, within [`UPLOAD_DEADLINE`].
+pub async fn read_body<B>(body: B, max: usize) -> Option<Bytes>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     read_within(body, max, UPLOAD_DEADLINE).await
 }
 
@@ -241,6 +247,12 @@ pub fn listen_addr(config: &crate::config::Config) -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests (STYLE.md)")]
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
     use super::*;
 
     /// A body that never sends a byte nor ends.
@@ -263,5 +275,55 @@ mod tests {
         let read = read_within(Stalled, 1 << 20, std::time::Duration::from_millis(100)).await;
         assert!(read.is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// A body sent one piece every `every`, `pieces` in all.
+    struct Trickle {
+        pieces: u32,
+        every: Duration,
+        next: Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl Trickle {
+        fn new(pieces: u32, every: Duration) -> Self {
+            Self { pieces, every, next: Box::pin(tokio::time::sleep(every)) }
+        }
+    }
+
+    impl hyper::body::Body for Trickle {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            if self.pieces == 0 {
+                return Poll::Ready(None);
+            }
+            std::task::ready!(self.next.as_mut().poll(cx));
+            self.pieces -= 1;
+            let every = self.every;
+            self.next.as_mut().reset(tokio::time::Instant::now() + every);
+            Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(&[b' '; 1024])))))
+        }
+    }
+
+    /// Issue 06: concurrent 12 MiB bodies over Phala's hop take longer than 30 s to arrive.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_slower_than_30_s_but_inside_the_envelope_life_is_read() {
+        let body = Trickle::new(45, Duration::from_secs(1));
+        let started = tokio::time::Instant::now();
+        let read = read_body(body, 1 << 20).await;
+        assert!(started.elapsed() > Duration::from_secs(30), "slower than the old deadline");
+        assert_eq!(read.map(|b| b.len()), Some(45 * 1024), "the whole body was read");
+        let too_slow = Trickle::new(61, Duration::from_secs(1));
+        assert!(read_body(too_slow, 1 << 20).await.is_none(), "not past the envelope's life");
+    }
+
+    #[test]
+    fn the_upload_deadline_is_the_envelope_life() {
+        let life = u64::from(crate::trust::ENVELOPE_LIFE_SECS);
+        assert_eq!(UPLOAD_DEADLINE, Duration::from_secs(life));
+        assert_eq!(life, 60, "P0 §1's longest (Niki, 1 Dec)");
     }
 }
