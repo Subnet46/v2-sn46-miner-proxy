@@ -53,7 +53,7 @@ thiserror = "2"
 sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
 sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
 sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
-sn46-providers = { git = "ssh://git@github.com/Subnet46/v2-sn46-providers.git", rev = "91b8c52d349ec47432f5fce8d3dfa1972399ee8b" }
+sn46-providers = { git = "ssh://git@github.com/Subnet46/v2-sn46-providers.git", rev = "9d572f162e079f7c2d6beb827ed11a7f6f860ffc" }
 # Key groups and learned capacity, the completion memory, the rewrite and the cleaner.
 sn46-groups = { git = "ssh://git@github.com/Subnet46/v2-sn46-groups.git", rev = "ce7da8a33ad1884a0edc90258a44407aa2fc4d55" }
 sn46-recall = { git = "ssh://git@github.com/Subnet46/v2-sn46-recall.git", rev = "0881551eb418c434573983b0ac8b6c8ecdba50c7" }

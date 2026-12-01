@@ -1381,7 +1381,7 @@ dependencies = [
 [[package]]
 name = "sn46-providers"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-providers.git?rev=91b8c52d349ec47432f5fce8d3dfa1972399ee8b#91b8c52d349ec47432f5fce8d3dfa1972399ee8b"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-providers.git?rev=9d572f162e079f7c2d6beb827ed11a7f6f860ffc#9d572f162e079f7c2d6beb827ed11a7f6f860ffc"
 dependencies = [
  "sn46-types",
  "sn46-wire",
