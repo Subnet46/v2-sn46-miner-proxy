@@ -32,6 +32,20 @@ pub const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The largest body other than an attempt's: chains, snapshots, queries.
 pub const SMALL_BODY_BYTES_MAX: usize = 1 << 20;
+/// What one stream may send before the proxy reads it (issue 06): the largest whitelisted
+/// provider's body limit (13.5 MiB, `PLAN.md`) and its headers' margin, so an upload never waits
+/// on a window update. hyper's default (1 MiB) let one connection carry at most 1 MiB per round
+/// trip: about 6 MB/s over Phala's 166 ms hop, shared by every upload on it.
+pub const STREAM_WINDOW: u32 = 14 * 1024 * 1024;
+/// What one connection may send before the proxy reads it: a 13.5 MiB body and a second upload's
+/// start; 16 MiB per round trip is about 100 MB/s at 166 ms.
+pub const CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
+/// Connections served with [`CONNECTION_WINDOW`] at once. Bytes a peer sends inside the window
+/// sit in hyper's buffers until read, before any envelope is checked, so these connections may
+/// hold at most `16 × 16 MiB` (the attempt bodies' own budget, `budget::TOTAL_KIB`, again).
+/// Past them a connection gets hyper's 1 MiB windows: slower, never refused (a router's
+/// connection is not known from an unauthenticated peer's when it is accepted).
+pub const WIDE_CONNECTIONS_MAX: usize = 16;
 
 /// What one connection knows beyond the app: the chain `POST /v1/delegation` presented. Checked
 /// on every envelope, never trusted for having been presented (C11).
@@ -51,6 +65,7 @@ pub async fn run(
     socket.bind(addr)?;
     let listener = socket.listen(BACKLOG)?;
     let acceptor = TlsAcceptor::from(tls);
+    let wide = Arc::new(tokio::sync::Semaphore::new(WIDE_CONNECTIONS_MAX));
     loop {
         // One connection's failure is never the server's: a peer that resets before its first
         // byte, or a full descriptor table, costs that connection only.
@@ -64,14 +79,16 @@ pub async fn run(
         if tcp.set_nodelay(true).is_err() {
             continue;
         }
-        let (app, acceptor) = (app.clone(), acceptor.clone());
+        let (app, acceptor, wide) = (app.clone(), acceptor.clone(), wide.clone());
         tokio::spawn(async move {
             let Ok(Ok(stream)) =
                 tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
             else {
                 return;
             };
-            serve_connection(app, stream).await;
+            // Held for the connection's life: its windows' bytes count until it ends.
+            let windows = wide.try_acquire_owned().ok();
+            serve_connection(app, stream, windows.is_some()).await;
         });
     }
 }
@@ -79,16 +96,29 @@ pub async fn run(
 async fn serve_connection(
     app: Arc<App>,
     stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    wide: bool,
 ) {
     let conn = Arc::new(std::sync::Mutex::new(Conn::default()));
     let service = hyper::service::service_fn(move |request| {
         let (app, conn) = (app.clone(), conn.clone());
         async move { Ok::<_, std::convert::Infallible>(route(&app, &conn, request).await) }
     });
+    // A broken connection ends its streams; their bodies' drop tells each attempt the hop is gone.
+    let _ = http2(wide).serve_connection(TokioIo::new(stream), service).await;
+}
+
+/// The HTTP/2 settings of one connection: [`STREAM_WINDOW`] and [`CONNECTION_WINDOW`] when it
+/// holds one of the [`WIDE_CONNECTIONS_MAX`] places, hyper's 1 MiB windows otherwise.
+pub fn http2(wide: bool) -> hyper::server::conn::http2::Builder<TokioExecutor> {
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     builder.max_concurrent_streams(STREAMS_MAX);
-    // A broken connection ends its streams; their bodies' drop tells each attempt the hop is gone.
-    let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+    if wide {
+        builder
+            .initial_stream_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW)
+            .adaptive_window(false);
+    }
+    builder
 }
 
 /// One request to its handler.
@@ -325,5 +355,90 @@ mod tests {
         let life = u64::from(crate::trust::ENVELOPE_LIFE_SECS);
         assert_eq!(UPLOAD_DEADLINE, Duration::from_secs(life));
         assert_eq!(life, 60, "P0 §1's longest (Niki, 1 Dec)");
+    }
+
+    #[test]
+    fn the_wide_windows_fit_a_whole_body_and_the_body_budget() {
+        let largest_body = 13 * 1024 * 1024 + 512 * 1024;
+        assert!(STREAM_WINDOW >= largest_body, "a 13.5 MiB body never waits on the window");
+        assert!(STREAM_WINDOW <= CONNECTION_WINDOW);
+        let windows = u64::from(CONNECTION_WINDOW) * WIDE_CONNECTIONS_MAX as u64;
+        let budget = u64::from(crate::budget::TOTAL_KIB) * 1024;
+        assert!(windows <= budget, "the wide connections hold at most the bodies' budget");
+        // At Phala's 166 ms round trip one connection may carry about 100 MB/s, not 6.
+        let per_second = u64::from(CONNECTION_WINDOW) * 1000 / 166;
+        assert!(per_second > 100_000_000);
+    }
+
+    /// Bytes `body` was asked for so far.
+    #[derive(Debug, Clone, Default)]
+    struct Counted(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Counted {
+        fn get(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// An endless body of 64 KiB pieces that counts what hyper takes.
+    struct Endless(Counted);
+
+    impl hyper::body::Body for Endless {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            const PIECE: usize = 64 * 1024;
+            self.0.0.fetch_add(PIECE, std::sync::atomic::Ordering::Relaxed);
+            Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(&[b' '; PIECE])))))
+        }
+    }
+
+    /// How many bytes one stream sends to a server built by [`http2`] that never reads them:
+    /// what its windows let through, plus the client's own send buffer.
+    async fn sent_unread(wide: bool, streams: usize) -> usize {
+        let (client, server) = tokio::io::duplex(64 << 20);
+        let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+            let _body = request.into_body();
+            std::future::pending::<()>().await;
+            Ok::<_, std::convert::Infallible>(Response::new(full(Bytes::new())))
+        });
+        tokio::spawn(http2(wide).serve_connection(TokioIo::new(server), service));
+        let (sender, conn) = hyper::client::conn::http2::handshake::<_, _, Endless>(
+            TokioExecutor::new(),
+            TokioIo::new(client),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(conn);
+        let counted = Counted::default();
+        for _ in 0..streams {
+            let mut sender = sender.clone();
+            let request = Request::post("http://p/").body(Endless(counted.clone())).unwrap();
+            tokio::spawn(async move { sender.send_request(request).await });
+        }
+        let mut last = usize::MAX;
+        while last != counted.get() {
+            last = counted.get();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        last
+    }
+
+    #[tokio::test]
+    async fn a_wide_connection_takes_a_whole_body_before_it_is_read() {
+        const MIB: usize = 1 << 20;
+        let narrow = sent_unread(false, 1).await;
+        assert!(narrow < 2 * MIB, "hyper's 1 MiB window and the client's buffer ({narrow})");
+        let one = sent_unread(true, 1).await;
+        let window = STREAM_WINDOW as usize;
+        assert!(one >= window, "a whole stream window ({one})");
+        assert!(one < window + MIB, "no more than the stream window and the buffer ({one})");
+        let two = sent_unread(true, 2).await;
+        let window = CONNECTION_WINDOW as usize;
+        assert!(two >= window, "two streams fill the connection window ({two})");
+        assert!(two < window + 2 * MIB, "and no more ({two})");
     }
 }
