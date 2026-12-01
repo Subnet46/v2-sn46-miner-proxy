@@ -16,3 +16,4 @@ services:
       - SN46_KEYS_SURPLUS
       - SN46_KEYS_OPENSCALE
       - SN46_KEYS_ENGY
+      - SN46_KEYS_REDPILL
