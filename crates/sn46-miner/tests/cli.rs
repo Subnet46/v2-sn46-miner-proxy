@@ -173,3 +173,19 @@ async fn a_control_that_stalls_after_its_headers_does_not_hang_the_cli() {
     assert!(matches!(status, Err(ControlError::Unreachable)), "{status:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[test]
+fn with_no_arguments_the_usage_names_the_production_defaults() {
+    assert_eq!(sn46_miner::DEFAULT_CONTROL, "https://control.instantnetwork.ai");
+    assert_eq!(
+        sn46_miner::DEFAULT_ROOT,
+        "2b9ddb2b5b3627edb3eda35d18c7296c1170be1d88af001c576f30c88e412e32"
+    );
+    assert!(sn46_hop::http::unhex::<32>(sn46_miner::DEFAULT_ROOT.as_bytes()).is_some());
+    assert!(Control::new(sn46_miner::DEFAULT_CONTROL).is_ok());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sn46-miner")).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let usage = String::from_utf8(out.stdout).unwrap();
+    assert!(usage.contains(&format!("--control {}", sn46_miner::DEFAULT_CONTROL)), "{usage}");
+    assert!(usage.contains(&format!("--root    {}", sn46_miner::DEFAULT_ROOT)), "{usage}");
+}
