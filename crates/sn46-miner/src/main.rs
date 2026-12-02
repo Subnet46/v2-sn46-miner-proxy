@@ -1,21 +1,31 @@
-//! `sn46-miner register --control <url> --endpoint <proxy url> --wallet <hotkey file>`
-//! `sn46-miner deregister --control <url> --wallet <hotkey file>`
-//! `sn46-miner status --control <url> --wallet <hotkey file>`
-//! `sn46-miner autoupdate --control <url> --root <hex> --cvm <id> --compose <template>
+//! `sn46-miner register [--control <url>] --endpoint <proxy url> --wallet <hotkey file>`
+//! `sn46-miner deregister [--control <url>] --wallet <hotkey file>`
+//! `sn46-miner status [--control <url>] --wallet <hotkey file>`
+//! `sn46-miner autoupdate [--control <url>] [--root <hex>] --cvm <id> --compose <template>
 //!     --state <file> [--phala <cli>] [--every <secs>] [--once]`
+//!
+//! `--control` defaults to [`DEFAULT_CONTROL`] and `--root` to [`DEFAULT_ROOT`].
 
 use std::io::Write;
 use std::process::ExitCode;
 
-use sn46_miner::Wallet;
 use sn46_miner::control::Control;
+use sn46_miner::{DEFAULT_CONTROL, DEFAULT_ROOT, Wallet};
 
-const USAGE: &str = "usage:
-  sn46-miner register   --control <url> --endpoint <proxy url> --wallet <hotkey file>
-  sn46-miner deregister --control <url> --wallet <hotkey file>
-  sn46-miner status     --control <url> --wallet <hotkey file>
-  sn46-miner autoupdate --control <url> --root <fleet root hex> --cvm <cvm id> --compose <template>
-                        --state <file> [--phala <cli>] [--every <secs>] [--once]";
+fn usage() -> String {
+    format!(
+        "usage:
+  sn46-miner register   [--control <url>] --endpoint <proxy url> --wallet <hotkey file>
+  sn46-miner deregister [--control <url>] --wallet <hotkey file>
+  sn46-miner status     [--control <url>] --wallet <hotkey file>
+  sn46-miner autoupdate [--control <url>] [--root <fleet root hex>] --cvm <cvm id>
+                        --compose <template> --state <file> [--phala <cli>] [--every <secs>]
+                        [--once]
+defaults (override for testing):
+  --control {DEFAULT_CONTROL}
+  --root    {DEFAULT_ROOT}"
+    )
+}
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i.saturating_add(1)).cloned())
@@ -27,13 +37,12 @@ async fn main() -> ExitCode {
     if args.get(1).is_some_and(|c| c == "autoupdate") {
         return match autoupdate_args(&args) {
             Some(a) => run_autoupdate(a).await,
-            None => say(USAGE, 2),
+            None => say(&usage(), 2),
         };
     }
-    let (Some(command), Some(control), Some(wallet)) =
-        (args.get(1), flag(&args, "--control"), flag(&args, "--wallet"))
-    else {
-        return say(USAGE, 2);
+    let control = flag(&args, "--control").unwrap_or_else(|| DEFAULT_CONTROL.into());
+    let (Some(command), Some(wallet)) = (args.get(1), flag(&args, "--wallet")) else {
+        return say(&usage(), 2);
     };
     let wallet = match Wallet::from_file(std::path::Path::new(&wallet)) {
         Ok(wallet) => wallet,
@@ -46,11 +55,11 @@ async fn main() -> ExitCode {
     let answer = match command.as_str() {
         "register" => match flag(&args, "--endpoint") {
             Some(endpoint) => control.register(&wallet, &endpoint).await,
-            None => return say(USAGE, 2),
+            None => return say(&usage(), 2),
         },
         "deregister" => control.deregister(&wallet).await,
         "status" => control.status(&wallet.hotkey.to_string()).await,
-        _ => return say(USAGE, 2),
+        _ => return say(&usage(), 2),
     };
     match answer {
         Ok(body) => say(&String::from_utf8_lossy(&body), 0),
@@ -77,9 +86,10 @@ struct AutoArgs {
 }
 
 fn autoupdate_args(args: &[String]) -> Option<AutoArgs> {
-    let root = sn46_hop::http::unhex::<32>(flag(args, "--root")?.trim().as_bytes())?;
+    let root = flag(args, "--root").unwrap_or_else(|| DEFAULT_ROOT.into());
+    let root = sn46_hop::http::unhex::<32>(root.trim().as_bytes())?;
     Some(AutoArgs {
-        control: flag(args, "--control")?,
+        control: flag(args, "--control").unwrap_or_else(|| DEFAULT_CONTROL.into()),
         root,
         cvm: flag(args, "--cvm")?,
         compose: flag(args, "--compose")?,

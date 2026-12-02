@@ -10,3 +10,9 @@ pub mod control;
 pub mod wallet;
 
 pub use wallet::Wallet;
+
+/// The production control plane's public miner routes; `--control` overrides it (tests, a local
+/// control).
+pub const DEFAULT_CONTROL: &str = "https://control.instantnetwork.ai";
+/// The fleet root's public key (ed25519, hex) that signs proxy releases; `--root` overrides it.
+pub const DEFAULT_ROOT: &str = "2b9ddb2b5b3627edb3eda35d18c7296c1170be1d88af001c576f30c88e412e32";

@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-miner-proxy/dev/in
 
 This puts `sn46-miner` in `~/.local/bin` and the proxy's `compose.yml` in `~/.local/share/sn46/`
 (Linux, x86_64 or aarch64; the download is checked against the release's `SHA256SUMS`). Add
-`| sh -s -- --system` for `/usr/local/bin`, `SN46_VERSION=v0.1.0` for a given release. Running it
+`| sh -s -- --system` for `/usr/local/bin`, `SN46_VERSION=v0.1.1` for a given release. Running it
 again upgrades.
 
 ## Run
@@ -22,9 +22,11 @@ again upgrades.
 You need a registered SN46 hotkey (a bittensor wallet), a Phala Cloud account with its CLI
 (`npx phala`), and a key for one or more providers.
 
-1. **Configure.** In `compose.yml`, replace `IMAGE_DIGEST` with the digest from the release notes
-   of the proxy image. Write a `.env` next to it with your hotkey's ss58 address and your keys;
-   leave out the providers you do not use (several keys for one provider: comma-separated):
+1. **Configure.** `compose.yml` already pins the current proxy release,
+   `ghcr.io/subnet46/sn46-proxy@sha256:daf8bbf6b7d705f21f3603214d5e184b1235913231838d1ea54cc0d808a8c6ac`
+   (every published digest: <https://github.com/orgs/Subnet46/packages/container/package/sn46-proxy>).
+   Write a `.env` next to it with your hotkey's ss58 address and your keys; leave out the
+   providers you do not use (several keys for one provider: comma-separated):
    ```sh
    SN46_HOTKEY=5...
    SN46_KEYS_DEEPINFRA=...
@@ -44,18 +46,24 @@ You need a registered SN46 hotkey (a bittensor wallet), a Phala Cloud account wi
    passthrough address (`npx phala cvms get`).
 3. **Register.**
    ```sh
-   sn46-miner register --control <control url> --endpoint <proxy url> \
-     --wallet ~/.bittensor/wallets/<wallet>/hotkeys/<hotkey>
-   sn46-miner status --control <control url> --wallet ~/.bittensor/wallets/<wallet>/hotkeys/<hotkey>
+   sn46-miner register --endpoint <proxy url> --wallet ~/.bittensor/wallets/<wallet>/hotkeys/<hotkey>
+   sn46-miner status --wallet ~/.bittensor/wallets/<wallet>/hotkeys/<hotkey>
    ```
-   The hotkey file signs the registration; it is read, never sent or printed.
-4. **Stay current** (optional): `sn46-miner autoupdate --control <url> --root <fleet root key>
-   --cvm <cvm id> --compose compose.yml --state <file>` redeploys the CVM whenever a newer signed
-   proxy release is published, keeping its encrypted keys. Run it under systemd or cron, with your
-   Phala CLI logged in.
+   The hotkey file signs the registration; it is read, never sent or printed. The CLI talks to
+   SN46's control plane at `https://control.instantnetwork.ai` (SN46 on mainnet, netuid 46);
+   `--control <url>` points it elsewhere for testing.
+4. **Stay current** (optional): make a template of the compose file, then run autoupdate:
+   ```sh
+   sed 's/@sha256:[0-9a-f]*/@{{image_digest}}/' compose.yml > compose.template.yml
+   sn46-miner autoupdate --cvm <cvm id> --compose compose.template.yml --state autoupdate.state
+   ```
+   It redeploys the CVM whenever a newer proxy release signed by the SN46 fleet root is published,
+   keeping its encrypted keys. Run it under systemd or cron, with your Phala CLI logged in. The
+   fleet root's public key is built in (`--root <hex>` overrides it for testing):
+   `2b9ddb2b5b3627edb3eda35d18c7296c1170be1d88af001c576f30c88e412e32`.
 
 `sn46-miner deregister` takes the proxy out of rotation. `sn46-miner` with no arguments prints
-every command and flag.
+every command and flag, and the defaults.
 
 ## Build from source
 
