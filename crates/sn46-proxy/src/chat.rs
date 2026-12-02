@@ -21,12 +21,14 @@ use sn46_types::attest::Envelope;
 use sn46_types::ids::Model;
 use sn46_types::request::{OutputLimit, ServingMode};
 use sn46_wire::rewrite::{Outgoing, RewriteError};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::admit::{Presented, admit, refused, why};
 use crate::app::App;
 use crate::pump::{Attempt, pump};
 use crate::reservation::Reservation;
-use crate::server::{json, read_body};
+use crate::server::{UPLOAD_DEADLINE, json, read_body};
+use crate::upload::{Claimed, Watch, read_attempt};
 use crate::upstream::{Upstream, group_id, group_of};
 use crate::{Body, clock};
 
@@ -48,14 +50,9 @@ pub async fn chat(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     let max = declared.unwrap_or(usize::MAX).min(sn46_types::request::BODY_BYTES_MAX);
-    let Some(_share) = app.budget.take(max, crate::budget::WAIT).await else {
-        app.counters.refused();
-        return refusal(Refused::Busy { group: GroupNow { id: 0, capacity: 0, in_flight: 0 } });
-    };
-    // Within the upload deadline: a stalled body gives its share of the budget back.
-    let Some(body) = read_body(body, max).await else {
-        let limit_bytes = u64::try_from(max).unwrap_or(u64::MAX);
-        return refusal(Refused::TooLarge { limit_bytes });
+    let (_share, body) = match arrive(app, headers, body, (started, max)).await {
+        Ok(arrived) => arrived,
+        Err(refused) => return refusal(refused),
     };
     let envelope = match admit(&app.acceptor, chain.as_ref(), headers, &body, clock::now_secs()) {
         Ok(envelope) => envelope,
@@ -88,8 +85,38 @@ pub async fn chat(
             return fault(&ProviderFault { status: 400, message: "unreadable request".into() });
         }
     }
-    let attempt = Attempt { envelope, started, verified };
+    let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    let attempt = Attempt { envelope, started, verified, body_bytes };
     call(app, up, attempt, Bytes::from(rewritten)).await
+}
+
+/// The attempt's share of the body budget and its whole body, or why it is refused. Watched
+/// from arrival: a router that resets the stream while the attempt waits for its share or its body
+/// has the handler dropped, and the watch logs the cancel (Codex pass 1).
+async fn arrive(
+    app: &App,
+    headers: &HeaderMap,
+    body: Incoming,
+    (started, max): (Instant, usize),
+) -> Result<(OwnedSemaphorePermit, Bytes), Refused> {
+    let mut watch = Watch::new(app, headers, started);
+    let Some(share) = app.budget.take(max, crate::budget::WAIT).await else {
+        watch.done();
+        app.counters.refused();
+        return Err(Refused::Busy { group: GroupNow { id: 0, capacity: 0, in_flight: 0 } });
+    };
+    watch.reading();
+    // Within the upload deadline: a stalled body gives its share of the budget back.
+    let read = read_attempt(body, max, UPLOAD_DEADLINE, watch.progress()).await;
+    watch.done();
+    match read {
+        Ok(body) => Ok((share, body)),
+        Err(unread) => {
+            app.log(&unread.event(Claimed::from_headers(headers), started.elapsed()));
+            let limit_bytes = u64::try_from(max).unwrap_or(u64::MAX);
+            Err(Refused::TooLarge { limit_bytes })
+        }
+    }
 }
 
 /// What the provider is asked for: thinking off, the envelope's limit, always streamed.
@@ -114,7 +141,7 @@ async fn call(app: &Arc<App>, up: &Upstream, attempt: Attempt, body: Bytes) -> R
         }
     };
     // From here every way out gives the key back, a dropped future included.
-    let reservation = Reservation::new(app.clone(), up.entry.provider, id, attempt.envelope);
+    let reservation = Reservation::new(app.clone(), up.entry.provider, id, attempt);
     let Some(key) = up.key(id) else {
         reservation.finish(Outcome::Failed);
         return fault(&ProviderFault { status: 0, message: "no key".into() });
@@ -262,4 +289,180 @@ fn sse(body: crate::channel::ChannelBody) -> Response<Body> {
         response.headers_mut().insert(hyper::header::CONTENT_TYPE, value);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests (STYLE.md)")]
+    use std::convert::Infallible;
+    use std::sync::Mutex;
+
+    use hyper::Request;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use sn46_types::attest::Route;
+    use sn46_types::ids::{
+        AttemptNo, CustomerId, Payee, RateVersion, RequestId, RouterInstance, SlotNo, UnixSecs,
+    };
+    use sn46_types::money::Funding;
+    use sn46_types::upstream::Billing;
+
+    use super::*;
+
+    /// What the logger wrote.
+    #[derive(Debug, Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        /// The first line with `event=<name>`, waiting up to two seconds for the writer thread;
+        /// on a blocking thread, so the connection's tasks go on meanwhile.
+        async fn wait_for(&self, name: &'static str) -> Option<String> {
+            let lines = self.clone();
+            tokio::task::spawn_blocking(move || lines.wait_blocking(name)).await.unwrap()
+        }
+
+        fn wait_blocking(&self, name: &str) -> Option<String> {
+            let field = format!("event={name} ");
+            for _ in 0..200 {
+                let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+                if let Some(line) = text.lines().find(|l| l.contains(&field)) {
+                    return Some(line.to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        }
+    }
+
+    /// A proxy with no providers whose log goes to `lines`.
+    fn app(lines: Lines) -> Arc<App> {
+        let (log, _writer) =
+            sn46_log::sink::Logger::start(lines, sn46_log::Level::Info, 64).unwrap();
+        let key = crate::tls::boot_key().unwrap();
+        Arc::new(App {
+            identity: key.identity,
+            hotkey: HOTKEY.parse().unwrap(),
+            boot_id: 1,
+            dstack: crate::dstack::Dstack::new("/nonexistent"),
+            log,
+            root: [1; 32],
+            acceptor: crate::trust::acceptor(key.identity, [1; 32]).unwrap(),
+            snapshot_version: Mutex::new(0),
+            budget: crate::budget::Budget::new(crate::budget::TOTAL_KIB),
+            upstreams: Vec::new(),
+            egress: crate::egress::Egress::new().unwrap(),
+            recall: Mutex::new(sn46_recall::Recall::new(16).unwrap()),
+            counters: crate::app::Counters::default(),
+        })
+    }
+
+    const HOTKEY: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+
+    fn envelope_hex() -> String {
+        let envelope = Envelope {
+            destination: sn46_types::ids::ProxyIdentity([5; 32]),
+            route: Route::ChatCompletions,
+            request: RequestId::from_random(0x77),
+            attempt: AttemptNo::FIRST,
+            slot: SlotNo::new(9).unwrap(),
+            limit_tokens: 64,
+            stream: true,
+            hedge: false,
+            body_sha256: [0; 32],
+            expires_at: UnixSecs::new(clock::now_secs().get() + 60),
+            payee: Payee::House,
+            billing: Billing {
+                customer: CustomerId::new(7),
+                rate: RateVersion::new(1),
+                funding: Funding::Cash,
+                router: RouterInstance::new(1),
+                prompt_bound: 40,
+            },
+        };
+        sn46_hop::http::hex(&envelope.to_bytes())
+    }
+
+    /// The proxy's attempt route behind an in-process HTTP/2 connection; a router side that sends
+    /// the envelope header and 1,000 body bytes, waits `pause`, then resets with `reset` (or not).
+    async fn upload(app: Arc<App>, pause: Duration, reset: Option<h2::Reason>) {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+            let app = app.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                Ok::<_, Infallible>(chat(&app, None, &parts.headers, body).await)
+            }
+        });
+        let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        tokio::spawn(async move { builder.serve_connection(TokioIo::new(server), service).await });
+        let (sender, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        let mut sender = sender.ready().await.unwrap();
+        let request = Request::post("http://proxy/v1/chat/completions")
+            .header(sn46_hop::http::ENVELOPE_HEADER, envelope_hex())
+            .body(())
+            .unwrap();
+        let (_response, mut stream) = sender.send_request(request, false).unwrap();
+        stream.send_data(Bytes::from(vec![b' '; 1_000]), false).unwrap();
+        tokio::time::sleep(pause).await;
+        if let Some(reason) = reset {
+            stream.send_reset(reason);
+        }
+        // The stream stays open (unless reset) while the test reads the log.
+        std::mem::forget(stream);
+    }
+
+    fn ids() -> String {
+        format!("rid={} attempt=1 slot=9", RequestId::from_random(0x77))
+    }
+
+    #[tokio::test]
+    async fn a_router_cancelling_during_the_upload_is_logged_with_its_bytes_and_time() {
+        let lines = Lines::default();
+        upload(app(lines.clone()), Duration::from_millis(150), Some(h2::Reason::CANCEL)).await;
+        let line = lines.wait_for("AttemptCancelled").await.unwrap();
+        assert!(line.contains(&format!("{} stage=upload bytes=1000 elapsed_ms=", ids())), "{line}");
+        let elapsed_ms: u32 = line.rsplit("elapsed_ms=").next().unwrap().parse().unwrap();
+        assert!((100..5_000).contains(&elapsed_ms), "reset 150 ms after sending: {line}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_reset_with_an_error_during_the_upload_is_a_failed_body_read() {
+        let lines = Lines::default();
+        let reset = Some(h2::Reason::INTERNAL_ERROR);
+        upload(app(lines.clone()), Duration::from_millis(10), reset).await;
+        let line = lines.wait_for("BodyReadFailed").await.unwrap();
+        assert!(line.contains(&format!("{} bytes=1000 elapsed_ms=", ids())), "{line}");
+        assert!(line.ends_with(" why=stream_reset"), "{line}");
+    }
+
+    /// Codex pass 1: hyper drops the handler of a stream reset while it waits for its share.
+    #[tokio::test]
+    async fn a_router_cancelling_while_the_body_budget_is_full_is_logged() {
+        let lines = Lines::default();
+        let app = app(lines.clone());
+        let all = app.budget.take(usize::MAX, Duration::from_secs(1)).await.unwrap();
+        upload(app, Duration::from_millis(200), Some(h2::Reason::CANCEL)).await;
+        let line = lines.wait_for("AttemptCancelled").await.unwrap();
+        assert!(line.contains(&format!("{} stage=budget bytes=0 elapsed_ms=", ids())), "{line}");
+        drop(all);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_past_its_deadline_is_logged_with_what_had_come() {
+        let lines = Lines::default();
+        upload(app(lines.clone()), Duration::from_millis(10), None).await;
+        tokio::time::sleep(UPLOAD_DEADLINE + Duration::from_secs(1)).await;
+        let line = lines.wait_for("UploadTimedOut").await.unwrap();
+        assert!(line.contains(&format!("{} bytes=1000 elapsed_ms=", ids())), "{line}");
+    }
 }

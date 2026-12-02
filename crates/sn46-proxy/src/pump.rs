@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 
 use crate::clock;
 use crate::reservation::Reservation;
+use crate::upload::Claimed;
 use crate::upstream::{Upstream, group_id};
 
 /// No provider byte for this long: the provider is gone (P0 §2).
@@ -39,6 +40,8 @@ pub struct Attempt {
     pub started: Instant,
     /// From arrival to the envelope's acceptance.
     pub verified: Duration,
+    /// The body's length as it arrived, before the rewrite.
+    pub body_bytes: u64,
 }
 
 /// How the provider's stream ended.
@@ -116,6 +119,12 @@ pub async fn pump(
     reservation.finish(pool_outcome(end, meta.complete));
     if end == End::Broken {
         app.log(&ProxyEvent::ProviderCut { slot: group.id, provider: up_provider, events });
+    }
+    // The router dropped the answer's body: it reset the stream or its connection went. A hop
+    // that stopped reading (a send past its deadline) keeps the body and is not a cancel.
+    if end == End::HopLost && tx.is_closed() {
+        let ids = Claimed::from_envelope(&attempt.envelope);
+        app.log(&ids.cancelled("answer", attempt.body_bytes, attempt.started.elapsed()));
     }
     let served = sn46_recall::Served {
         provider: up_provider,
