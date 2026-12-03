@@ -128,7 +128,7 @@ fn outgoing(envelope: &Envelope) -> Result<Outgoing, sn46_types::request::Reques
 /// Chooses a key and calls the provider; streams its answer back, or says why not.
 async fn call(app: &Arc<App>, up: &Upstream, attempt: Attempt, body: Bytes) -> Response<Body> {
     let now_ms = clock::now_ms();
-    let choice = up.pool().choose(now_ms);
+    let choice = up.choose(now_ms);
     let id = match choice {
         Choice::Key(id) => id,
         Choice::Busy => {
@@ -197,6 +197,10 @@ async fn provider_refused(
     let outcome = match status {
         429 => Outcome::Refused { retry_after_ms },
         401..=403 => {
+            if status == 402 {
+                // Unpaid: the account behind this key has nothing left (ADR 0027).
+                up.balances().unpaid(id, clock::now_ms());
+            }
             app.log(&ProxyEvent::KeyRefused { slot: group, provider, status });
             Outcome::Dead
         }

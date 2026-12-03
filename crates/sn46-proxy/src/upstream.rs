@@ -5,8 +5,10 @@
 //! group's first key, so a slot names exactly one group of one provider for this boot (P0 §3).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use sn46_groups::{GroupView, KeyId, Pool};
+use sn46_groups::runway::Balances;
+use sn46_groups::{Choice, GroupView, KEYS_MAX, KeyId, Pool};
 use sn46_providers::Entry;
 use sn46_types::ids::{Provider, SlotNo};
 use sn46_wire::rewrite::{Rewrite, RewriteConfig};
@@ -20,6 +22,11 @@ pub struct Upstream {
     pub url: String,
     pub keys: Vec<ApiKey>,
     pub pool: Mutex<Pool>,
+    /// Its keys' accounts and their runway (ADR 0027); empty without a balance endpoint.
+    pub balances: Mutex<Balances>,
+    /// Per key, how its last balance read failed: 0 when it answered, else 1 + the status (0 for
+    /// no answer). `balance_unread` is logged when this changes to a failure, not every read.
+    pub unread: [AtomicU32; KEYS_MAX],
     pub rewrite: Rewrite,
 }
 
@@ -50,7 +57,15 @@ impl Upstream {
             body_bytes_max: usize::try_from(entry.body_bytes_max).unwrap_or(0),
         })
         .map_err(|_| UpstreamError::Rewrite(entry.provider))?;
-        Ok(Self { entry, url, keys, pool: Mutex::new(pool), rewrite })
+        let balances = Mutex::new(Balances::new());
+        let unread = std::array::from_fn(|_| AtomicU32::new(0));
+        Ok(Self { entry, url, keys, pool: Mutex::new(pool), balances, unread, rewrite })
+    }
+
+    /// Records how `id`'s balance read went (`None`: it answered); true when a failure is new,
+    /// a different status from the last read's: only then is it logged.
+    pub fn balance_unread(&self, id: KeyId, failed: Option<u16>) -> bool {
+        self.unread.get(usize::from(id.get())).is_some_and(|slot| newly_failed(slot, failed))
     }
 
     pub fn key(&self, id: KeyId) -> Option<&ApiKey> {
@@ -60,6 +75,16 @@ impl Upstream {
     /// The pool, even after a panic elsewhere poisoned its lock: its state is checked on every use.
     pub fn pool(&self) -> std::sync::MutexGuard<'_, Pool> {
         self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn balances(&self) -> std::sync::MutexGuard<'_, Balances> {
+        self.balances.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A key for the next request, never one whose account is about to run dry.
+    pub fn choose(&self, now_ms: u64) -> Choice {
+        let closed = self.balances().closed(self.keys.len(), now_ms);
+        self.pool().choose_skipping(now_ms, closed)
     }
 }
 
@@ -106,9 +131,25 @@ pub fn view_id(provider: Provider, view: &GroupView) -> u16 {
     group_id(provider, view.first)
 }
 
+/// Stores how a read went in `slot`; true when it failed and the last read did not fail the
+/// same way.
+fn newly_failed(slot: &AtomicU32, failed: Option<u16>) -> bool {
+    let now = failed.map_or(0, |status| u32::from(status).saturating_add(1));
+    let before = slot.swap(now, Ordering::Relaxed);
+    now != 0 && now != before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_balance_read_failure_is_logged_when_it_starts_or_changes_not_every_round() {
+        let slot = AtomicU32::new(0);
+        let rounds = [Some(403), Some(403), Some(403), Some(0), None, None, Some(403)];
+        let logged: Vec<bool> = rounds.iter().map(|r| newly_failed(&slot, *r)).collect();
+        assert_eq!(logged, [true, false, false, true, false, false, true]);
+    }
 
     #[test]
     fn a_group_id_names_its_provider_and_first_key_and_is_never_zero() {

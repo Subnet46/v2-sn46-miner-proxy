@@ -24,7 +24,10 @@ pub const HEARTBEAT: Duration = Duration::from_secs(60);
 pub fn groups(app: &App, now_ms: u64) -> Vec<GroupRow> {
     let mut rows = Vec::new();
     for up in &app.upstreams {
-        for view in up.pool().groups(now_ms) {
+        // The pool's lock ends here, before the balances' is taken (one lock at a time).
+        let views = up.pool().groups(now_ms);
+        for view in views {
+            let runway = up.balances().group_runway(view.members, now_ms);
             rows.push(GroupRow {
                 id: view_id(up.entry.provider, &view),
                 provider: up.entry.provider,
@@ -33,6 +36,8 @@ pub fn groups(app: &App, now_ms: u64) -> Vec<GroupRow> {
                 capacity: view.capacity,
                 in_flight: view.in_flight,
                 closed_until_ms: view.closed_until_ms,
+                runway_secs: runway.map(|(secs, _)| secs),
+                runway_at_ms: runway.map(|(_, read_at)| read_at),
             });
         }
     }

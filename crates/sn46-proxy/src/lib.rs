@@ -11,6 +11,7 @@
 
 pub mod admit;
 pub mod app;
+pub mod balance;
 pub mod budget;
 pub mod channel;
 pub mod chat;
