@@ -52,6 +52,8 @@ pub fn state(app: &App) -> Response<Body> {
         hotkey: Some(app.hotkey),
         revocation_version: app.acceptor.revocation_version(),
         groups: groups(app, clock::now_ms()),
+        // This build reads snapshots with reference cards (ADR 0027): control waits for it.
+        reads_reference: true,
     };
     match state.to_body() {
         Ok(body) => json(StatusCode::OK, body),
