@@ -346,12 +346,7 @@ fn meta(
     finish: Option<String>,
 ) -> Meta {
     let usage = match totals.usage {
-        Some(Ok(tokens)) => Some(HopUsage {
-            prompt: tokens.prompt(),
-            cached: tokens.cached(),
-            output: tokens.completion(),
-            reasoning: 0,
-        }),
+        Some(Ok(tokens)) => Some(hop_usage(&tokens)),
         _ => None,
     };
     Meta {
@@ -363,6 +358,18 @@ fn meta(
         finish,
         timings,
         group,
+    }
+}
+
+/// The provider's usage as the hop carries it, reasoning included (Codex plan finding 7): the
+/// router bills reasoning as output and checks it against the serving mode, and the completion
+/// memory keeps it for a router recovering the attempt.
+fn hop_usage(tokens: &sn46_types::units::Tokens) -> HopUsage {
+    HopUsage {
+        prompt: tokens.prompt(),
+        cached: tokens.cached(),
+        output: tokens.completion(),
+        reasoning: tokens.reasoning(),
     }
 }
 
@@ -382,7 +389,22 @@ fn meta_line(meta: &Meta) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests (STYLE.md)")]
     use super::*;
+
+    #[test]
+    fn the_hop_usage_carries_the_reasoning_tokens_inside_the_output() {
+        let counts = sn46_types::units::TokenCounts {
+            prompt: 120,
+            cached: 64,
+            completion: 50,
+            reasoning: 30,
+        };
+        let tokens = sn46_types::units::Tokens::new(counts).unwrap();
+        let usage = hop_usage(&tokens);
+        assert_eq!((usage.output, usage.reasoning), (50, 30));
+        assert_eq!(usage.tokens(), Ok(tokens), "the router reads back what the provider said");
+    }
 
     #[test]
     fn only_a_whole_generation_teaches_the_pool_a_success() {
