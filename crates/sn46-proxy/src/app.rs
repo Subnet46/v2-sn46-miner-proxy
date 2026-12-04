@@ -35,6 +35,8 @@ pub struct App {
     /// check to the version update, so two forwarded snapshots are applied one after the other
     /// (Codex pass 1).
     pub snapshot_version: Mutex<u64>,
+    /// The rate cards of the snapshots taken, and the model each names (ADR 0028).
+    pub rates: Mutex<crate::model::Rates>,
     /// The memory all attempt bodies may hold at once.
     pub budget: crate::budget::Budget,
     /// One per provider the miner gave keys for, in provider order.
@@ -86,6 +88,10 @@ impl App {
     pub fn served(&self, provider: Provider, model: Model) -> Option<(&Upstream, &ModelUpstream)> {
         let up = self.upstream(provider)?;
         Some((up, up.model(model)?))
+    }
+
+    pub fn rates(&self) -> std::sync::MutexGuard<'_, crate::model::Rates> {
+        self.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn recall(&self) -> std::sync::MutexGuard<'_, Recall> {

@@ -1,10 +1,11 @@
-//! One attempt, `POST /v1/chat/completions` (P0 §1-§3): the envelope check, the provider and key,
-//! the one rewrite, the provider call, then the hop stream: `: sn46-first` at the provider's first
-//! token, the cleaned `data:` events (or one assembled document for a customer who did not stream),
-//! and `: sn46-meta v1` last. Refusals before any provider call are typed bodies; a provider that
-//! fails before any answer byte gets a [`ProviderFault`]. Every attempt that reached a provider is
-//! remembered (`sn46-recall`); a hop lost mid-answer cancels the provider call and is remembered
-//! as `router_gone` with what came so far (X13).
+//! One attempt, `POST /v1/chat/completions` (P0 §1-§3): the envelope check, the model its rate
+//! names (ADR 0028), the provider and key, the one rewrite, the provider call, then the hop stream:
+//! `: sn46-first` at the provider's first token, the cleaned `data:` events (or one assembled
+//! document for a customer who did not stream), and `: sn46-meta v1` last. Refusals before any
+//! provider call are typed bodies; a provider that fails before any answer byte gets a
+//! [`ProviderFault`]. Every attempt that reached a provider is remembered (`sn46-recall`); a hop
+//! lost mid-answer cancels the provider call and is remembered as `router_gone` with what came so
+//! far (X13).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::{HeaderMap, Response, StatusCode};
 use sn46_groups::{Choice, KeyId, Outcome};
-use sn46_hop::format::{CompletionStatus, GroupNow, Refused};
+use sn46_hop::format::{CompletionStatus, EnvelopeWord, GroupNow, Refused};
 use sn46_hop::http::{FAULT_MESSAGE_BYTES_MAX, PROVIDER_FAULT_STATUS, ProviderFault};
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
@@ -25,6 +26,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::admit::{Presented, admit, refused, why};
 use crate::app::App;
+use crate::model::ModelError;
 use crate::pump::{Attempt, pump};
 use crate::reservation::Reservation;
 use crate::server::{UPLOAD_DEADLINE, json, read_body};
@@ -66,14 +68,9 @@ pub async fn chat(
         }
     };
     let verified = started.elapsed();
-    let model = Model::DeepSeekV41Flash;
-    let provider = group_of(envelope.slot).map(|(p, _)| p);
-    let Some(served) = provider.and_then(|p| app.served(p, model)) else {
-        app.counters.refused();
-        return match provider {
-            Some(provider) => refusal(Refused::NoKey { provider }),
-            None => refusal(refused(sn46_hop::accept::Refusal::Malformed)),
-        };
+    let (served, model) = match route(app, &envelope, &body) {
+        Ok(routed) => routed,
+        Err(response) => return *response,
     };
     let Ok(outgoing) = outgoing(&envelope, model) else {
         return fault(&ProviderFault { status: 400, message: "invalid output limit".into() });
@@ -93,6 +90,40 @@ pub async fn chat(
     let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
     let attempt = Attempt { envelope, model, started, verified, body_bytes };
     call(app, served, attempt, Bytes::from(rewritten)).await
+}
+
+/// The model the attempt is for and the upstream that serves it, or the answer refusing it. A rate
+/// this proxy has no card for, or a body naming another model than the card, is refused as a
+/// malformed envelope before any provider call (ADR 0028): the router signed what it should not
+/// have, or this proxy lacks its snapshot, and another attempt from the router is no use.
+fn route<'a>(
+    app: &'a App,
+    envelope: &Envelope,
+    body: &[u8],
+) -> Result<(Served<'a>, Model), Box<Response<Body>>> {
+    let rated = app.rates().model(envelope.billing.rate);
+    let model = match crate::model::model_of(rated, body) {
+        Ok(model) => model,
+        Err(ModelError::Unreadable) => {
+            let unreadable = ProviderFault { status: 400, message: "unreadable request".into() };
+            return Err(Box::new(fault(&unreadable)));
+        }
+        Err(error) => {
+            app.counters.refused();
+            app.log(&ProxyEvent::EnvelopeRefused { why: error.why() });
+            return Err(Box::new(refusal(Refused::Envelope { error: EnvelopeWord::Malformed })));
+        }
+    };
+    let provider = group_of(envelope.slot).map(|(p, _)| p);
+    let Some(served) = provider.and_then(|p| app.served(p, model)) else {
+        app.counters.refused();
+        return Err(Box::new(match provider {
+            // No key for the provider, or it does not serve the model here.
+            Some(provider) => refusal(Refused::NoKey { provider }),
+            None => refusal(refused(sn46_hop::accept::Refusal::Malformed)),
+        }));
+    };
+    Ok((served, model))
 }
 
 /// The attempt's share of the body budget and its whole body, or why it is refused. Watched
@@ -370,6 +401,7 @@ mod tests {
             root: [1; 32],
             acceptor: crate::trust::acceptor(key.identity, [1; 32]).unwrap(),
             snapshot_version: Mutex::new(0),
+            rates: Mutex::default(),
             budget: crate::budget::Budget::new(crate::budget::TOTAL_KIB),
             upstreams: Vec::new(),
             egress: crate::egress::Egress::new().unwrap(),

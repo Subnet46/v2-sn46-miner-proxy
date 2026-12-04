@@ -14,8 +14,8 @@ use sn46_proxy::devclient::{Client, read_hop};
 use sn46_proxy::upstream::group_id;
 use sn46_types::attest::{Envelope, EnvelopeError, Route};
 use sn46_types::ids::{
-    AttemptNo, CustomerId, Hotkey, Payee, Provider, ProxyIdentity, RateVersion, RequestId, SlotNo,
-    UnixSecs,
+    AttemptNo, CustomerId, Hotkey, Model, Payee, Provider, ProxyIdentity, RateVersion, RequestId,
+    SlotNo, UnixSecs,
 };
 use sn46_types::money::Funding;
 use sn46_types::trust::{RevocationList, SignedRevocations};
@@ -220,8 +220,8 @@ async fn too_large_no_key_and_provider_faults_are_typed() {
     let fault = client.attempt(key, &envelope(me, 40, true, BODY), BODY).await.unwrap();
     assert_eq!(fault.status, 502);
     assert_eq!(ProviderFault::from_body(&fault.body).unwrap().status, 500);
-    let big = [br#"{"model":"m","messages":[],"pad":""#.as_slice(), &vec![b'a'; 5_000_000], b"\"}"]
-        .concat();
+    let head = br#"{"model":"deepseek-v4.1-flash-1017","messages":[],"pad":""#;
+    let big = [head.as_slice(), &vec![b'a'; 5_000_000], b"\"}"].concat();
     let too_large = client.attempt(key, &envelope(me, 41, true, &big), &big).await.unwrap();
     assert_eq!(too_large.status, 413);
     assert!(matches!(Refused::from_body(&too_large.body).unwrap(), Refused::TooLarge { .. }));
@@ -378,4 +378,75 @@ async fn a_newer_snapshot_without_this_proxy_stops_its_envelopes() {
     assert_eq!(client.snapshot(signed.to_bytes()).await.unwrap(), 204);
     let after = client.attempt(key, &envelope(me, 81, true, BODY), BODY).await.unwrap();
     assert_eq!(word(&after.body), is(EnvelopeError::Payee), "fail closed");
+}
+
+/// A stack whose snapshot carries a card per model (rate version = model code).
+async fn four_model_stack(fake_vars: &[(&str, &str)]) -> (Stack, Client) {
+    let stack = stack(fake_vars, kit_at(now()));
+    let mut client = Client::connect(stack.proxy.addr).await.unwrap();
+    assert_eq!(client.present(&stack.kit.issuer, &stack.kit.router).await.unwrap(), 204);
+    assert_eq!(client.snapshot(common::four_models(&stack.kit, 1)).await.unwrap(), 204);
+    (stack, client)
+}
+
+fn for_model(to: ProxyIdentity, request: u128, model: Model, body: &[u8]) -> Envelope {
+    let mut envelope = envelope(to, request, true, body);
+    envelope.billing.rate = common::rate_of(model);
+    envelope
+}
+
+const KIMI: &[u8] =
+    br#"{"model":"moonshotai/Kimi-K3.1-Pro","messages":[{"role":"user","content":"hi"}]}"#;
+
+#[tokio::test]
+async fn a_thinking_model_streams_its_reasoning_and_the_meta_bills_it_as_output() {
+    let vars =
+        [("SN46_FAKE_TOKENS", "3"), ("SN46_FAKE_REASONING", "5"), ("SN46_FAKE_TOKEN_MS", "1")];
+    let (stack, mut client) = four_model_stack(&vars).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let key = &stack.kit.router_key;
+    let kimi = for_model(me, 90, Model::KimiK31Pro, KIMI);
+    let answer = client.attempt(key, &kimi, KIMI).await.unwrap();
+    assert_eq!(answer.status, 200, "{:?}", answer.body);
+    let read = read_hop(&answer.body);
+    let text: Vec<String> = read.data.iter().map(|d| String::from_utf8_lossy(d).into()).collect();
+    let reasoning = text.iter().filter(|d| d.contains(r#""reasoning_content":"r"#)).count();
+    let content = text.iter().filter(|d| d.contains(r#""content":"t"#)).count();
+    assert_eq!((reasoning, content), (5, 3), "{text:?}");
+    assert!(
+        text.iter().all(|d| d == "[DONE]" || d.contains(r#""model":"moonshotai/Kimi-K3.1-Pro""#))
+    );
+    let meta = read.meta.unwrap();
+    let usage = meta.usage.unwrap();
+    assert_eq!((usage.output, usage.reasoning), (8, 5), "reasoning is billed as output");
+    assert!(meta.complete && read.first);
+    // A customer who did not stream gets the reasoning in the one document.
+    let json = Envelope { stream: false, ..for_model(me, 91, Model::KimiK31Pro, KIMI) };
+    let read = read_hop(&client.attempt(key, &json, KIMI).await.unwrap().body);
+    let doc: serde_json::Value = serde_json::from_slice(&read.data[0]).unwrap();
+    let message = &doc["choices"][0]["message"];
+    assert_eq!(message["reasoning_content"], "r0 r1 r2 r3 r4 ", "{doc}");
+    assert_eq!(message["content"], "t5 t6 t7 ", "{doc}");
+}
+
+#[tokio::test]
+async fn a_rate_naming_another_model_or_no_card_is_refused_before_any_provider_call() {
+    let (stack, mut client) = four_model_stack(&[("SN46_FAKE_TOKEN_MS", "1")]).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let key = &stack.kit.router_key;
+    let before = common::requests(&stack._fake);
+    // The body asks for Kimi, the router signed DeepSeek's card.
+    let crossed = for_model(me, 92, Model::DeepSeekV41Flash, KIMI);
+    let refused = client.attempt(key, &crossed, KIMI).await.unwrap();
+    assert_eq!((refused.status, word(&refused.body)), (403, is(EnvelopeError::Malformed)));
+    assert!(stack.proxy.logged("EnvelopeRefused").unwrap().ends_with("why=model_mismatch"));
+    let mut unknown = for_model(me, 93, Model::KimiK31Pro, KIMI);
+    unknown.billing.rate = RateVersion::new(99);
+    let refused = client.attempt(key, &unknown, KIMI).await.unwrap();
+    assert_eq!((refused.status, word(&refused.body)), (403, is(EnvelopeError::Malformed)));
+    assert_eq!(common::requests(&stack._fake), before, "no provider call");
+    // The same body under its own card is served.
+    let ok = client.attempt(key, &for_model(me, 94, Model::KimiK31Pro, KIMI), KIMI).await.unwrap();
+    assert_eq!(ok.status, 200);
+    assert_eq!(common::requests(&stack._fake), before + 1);
 }

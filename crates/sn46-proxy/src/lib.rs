@@ -22,6 +22,7 @@ pub mod devclient;
 pub mod dstack;
 pub mod egress;
 pub mod memory;
+pub mod model;
 pub mod pump;
 pub mod reservation;
 pub mod server;

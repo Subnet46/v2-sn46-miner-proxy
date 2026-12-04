@@ -57,6 +57,7 @@ async fn start(config: Config) -> Result<(), String> {
         root,
         acceptor,
         snapshot_version: std::sync::Mutex::new(0),
+        rates: std::sync::Mutex::default(),
         budget: sn46_proxy::budget::Budget::new(sn46_proxy::budget::TOTAL_KIB),
         identity: key.identity,
         hotkey: config.hotkey,

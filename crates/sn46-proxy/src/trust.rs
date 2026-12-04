@@ -93,11 +93,13 @@ pub fn payee_in(snapshot: &Snapshot, hotkey: &Hotkey) -> Option<Payee> {
 }
 
 /// What a forwarded snapshot did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     pub version: u64,
     pub payee: Option<Payee>,
     pub revocations_taken: bool,
+    /// The snapshot itself: its rate cards name the models of the envelopes signed under them.
+    pub snapshot: Snapshot,
 }
 
 /// What a snapshot is judged by and applied to.
@@ -129,5 +131,5 @@ pub fn apply_snapshot(
         Some(payee) => shards.set_payee(payee),
         None => shards.clear_payee(),
     }
-    Ok(Applied { version: snapshot.version(), payee, revocations_taken })
+    Ok(Applied { version: snapshot.version(), payee, revocations_taken, snapshot })
 }

@@ -176,3 +176,47 @@ pub fn requests(fake: &Fake) -> u64 {
     let answer = http(fake.port, "GET", "/requests", "");
     answer.split("\r\n\r\n").nth(1).unwrap().trim().parse().unwrap()
 }
+
+/// The rate version of `model`'s card in [`four_models`]: its code.
+pub fn rate_of(model: sn46_types::ids::Model) -> sn46_types::ids::RateVersion {
+    sn46_types::ids::RateVersion::new(u32::from(model.code()))
+}
+
+/// A house snapshot of `version` with one rate card per model, each at [`rate_of`] (the kit's
+/// snapshot carries the launch model's only), signed by the kit's control key.
+pub fn four_models(kit: &sn46_hop::kit::Kit, version: u64) -> Vec<u8> {
+    use sn46_types::ids::Model;
+    use sn46_types::snapshot::SnapshotParts;
+    use sn46_types::snapshot::{Endpoint, Policy, PolicyId, ProxyEntry, RateEntry, Snapshot};
+    use sn46_types::units::{PerToken, Rate, RateCard};
+    let price = Rate::new(PerToken { prompt: 3_300, cached: 66, completion: 13_200 }).unwrap();
+    let payout = Rate::new(PerToken { prompt: 3_000, cached: 60, completion: 12_000 }).unwrap();
+    let card = |model: Model| RateCard::new(rate_of(model), model, price, payout).unwrap();
+    let endpoint = Endpoint::new("https://127.0.0.1:8443").unwrap();
+    let parts = SnapshotParts {
+        version,
+        issued_at: sn46_proxy::clock::now_secs(),
+        proxies: vec![ProxyEntry::House { endpoint, policy: PolicyId::new(1) }],
+        policies: vec![Policy {
+            id: PolicyId::new(1),
+            dev: true,
+            os: vec![sn46_hop::kit::sample_os(1)],
+            images: vec![[2; 32]],
+            accept_out_of_date_for_secs: 0,
+            reattest_every_secs: 300,
+        }],
+        whitelist: Vec::new(),
+        excluded: Vec::new(),
+        rates: Model::ALL.map(|m| RateEntry { card: card(m), provider_costs: Vec::new() }).into(),
+        speed: Vec::new(),
+        revocations: kit.revocations.clone(),
+    };
+    let bytes = Snapshot::new(parts).unwrap().to_bytes();
+    let signed = sn46_hop::signed::SignedSnapshot {
+        issuer: kit.issuer,
+        control: kit.control,
+        signature: kit.control_key.sign(&bytes),
+        bytes,
+    };
+    signed.to_bytes()
+}
