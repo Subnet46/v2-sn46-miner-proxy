@@ -1,8 +1,10 @@
 //! The hop stream of one attempt (P0 §2): the provider's bytes through the splitter, classifier and
 //! cleaner (`ProxyStream`), `: sn46-first` before the event that carries the first token, the
 //! cleaned events (or, for a customer who did not stream, one assembled document), and
-//! `: sn46-meta v1` last. A send that fails means the hop is gone: the provider call is dropped,
-//! which cancels it, and the attempt is remembered as `router_gone` with the usage so far.
+//! `: sn46-meta v1` last. An answer cut at the customer's limit closes the provider's stream at
+//! once (Codex plan finding 3): reading on would let a provider bill output nobody receives. A send
+//! that fails means the hop is gone: the provider call is dropped, which cancels it, and the
+//! attempt is remembered as `router_gone` with the usage so far.
 
 use std::time::{Duration, Instant};
 
@@ -55,7 +57,13 @@ pub enum End {
     Broken,
     /// The hop to the router is gone.
     HopLost,
+    /// We cut the answer at the customer's output limit (reasoning counted, ADR 0028) and closed
+    /// the provider's stream: a whole answer, without the provider's usage.
+    Cut,
 }
+
+/// The end marker of a streamed answer, ours after a cut.
+const DONE: &[u8] = b"data: [DONE]\n\n";
 
 /// What the pump measured.
 #[derive(Debug, Clone, Copy, Default)]
@@ -103,22 +111,21 @@ pub async fn pump(
     };
     let mut stream =
         ProxyStream::new(cleaner, mu.entry.returned_model, sn46_hop::sse::EVENT_BYTES_MAX);
-    if mu.entry.output_floor > attempt.envelope.limit_tokens {
-        stream.cut_at(attempt.envelope.limit_tokens);
+    let limit = attempt.envelope.limit_tokens;
+    let cut = (mu.entry.output_floor > limit).then_some(limit);
+    if let Some(limit) = cut {
+        stream.cut_at(limit);
     }
     let mut assembler = (!attempt.envelope.stream).then(Assembler::new);
     let mut marks = Marks::default();
     let hop = Hop { tx: &tx, started: attempt.started };
-    let mut end = relay(&mut stream, &mut assembler, response.into_body(), hop, &mut marks).await;
-    if end == End::Closed {
-        end = finish(&mut stream, assembler.as_mut(), hop).await;
-    }
-    if end == End::Closed && assembler.is_some() {
-        end = send_document(assembler.as_ref(), hop).await;
-    }
+    let body = response.into_body();
+    let (mut end, cut_short) =
+        answer(&mut stream, &mut assembler, (body, cut), hop, &mut marks).await;
     let group = group_now(up.entry.provider, mu, id);
     let timings = timings(&attempt, headers_at, &marks, stream.token_events());
-    let meta = meta(stream.totals(), end, timings, group, stream.cleaner().last_finish());
+    let finish = stream.cleaner().last_finish();
+    let meta = meta(stream.totals(), (end, cut_short), timings, group, finish);
     if end != End::HopLost && !hop.send(Bytes::from(meta_line(&meta))).await {
         end = End::HopLost;
     }
@@ -152,7 +159,11 @@ pub async fn pump(
 /// the key and teaches nothing, so cut, errored or abandoned answers never grow a group's
 /// capacity (Codex pass 2).
 pub fn pool_outcome(end: End, complete: bool) -> Outcome {
-    if end == End::Closed && complete { Outcome::Success } else { Outcome::Failed }
+    if matches!(end, End::Closed | End::Cut) && complete {
+        Outcome::Success
+    } else {
+        Outcome::Failed
+    }
 }
 
 /// How long the next provider read may wait: the idle limit (or what is left of the first-token
@@ -173,8 +184,8 @@ pub fn read_wait(first_sent: bool, waited: Duration) -> Option<Duration> {
 fn status(end: End, meta: &Meta) -> CompletionStatus {
     match end {
         End::HopLost => CompletionStatus::RouterGone,
-        End::Closed if meta.complete => CompletionStatus::Complete,
-        End::Closed | End::Broken => CompletionStatus::Failed,
+        End::Closed | End::Cut if meta.complete => CompletionStatus::Complete,
+        End::Closed | End::Cut | End::Broken => CompletionStatus::Failed,
     }
 }
 
@@ -209,14 +220,51 @@ pub async fn send_within(tx: &mpsc::Sender<Bytes>, bytes: Bytes, limit: Duration
     matches!(tokio::time::timeout(limit, tx.send(bytes)).await, Ok(Ok(())))
 }
 
-/// Relays provider frames until the provider closes, breaks, stalls or the hop goes.
-async fn relay(
+/// Relays the answer to its end and finishes it: the provider's close, or our cut, after which
+/// the provider's stream is closed and the end marker is ours. Also says whether it was cut.
+async fn answer<B>(
     stream: &mut ProxyStream,
     assembler: &mut Option<Assembler>,
-    mut body: Incoming,
+    (body, cut): (B, Option<u32>),
     hop: Hop<'_>,
     marks: &mut Marks,
-) -> End {
+) -> (End, bool)
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    // `relay` owns the body: it is dropped, closing the provider's stream, when relay returns.
+    let end = relay(stream, assembler, (body, cut), hop, marks).await;
+    let cut_short = end == End::Cut;
+    let mut end = match end {
+        End::Cut if assembler.is_none() => {
+            if hop.send(Bytes::from_static(DONE)).await {
+                End::Closed
+            } else {
+                End::HopLost
+            }
+        }
+        End::Cut => End::Closed,
+        End::Closed => finish(stream, assembler.as_mut(), hop).await,
+        End::Broken | End::HopLost => end,
+    };
+    if end == End::Closed && assembler.is_some() {
+        end = send_document(assembler.as_ref(), hop).await;
+    }
+    (end, cut_short)
+}
+
+/// Relays provider frames until the provider closes, breaks, stalls, the hop goes, or the answer
+/// reaches its cut (`cut`, output events counted with reasoning).
+async fn relay<B>(
+    stream: &mut ProxyStream,
+    assembler: &mut Option<Assembler>,
+    (mut body, cut): (B, Option<u32>),
+    hop: Hop<'_>,
+    marks: &mut Marks,
+) -> End
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
     let (tx, started) = (hop.tx, hop.started);
     let mut out = Vec::new();
     let mut first_sent = false;
@@ -258,17 +306,24 @@ async fn relay(
         if let Some(end) = forward(&out, assembler.as_mut(), hop).await {
             return end;
         }
+        if cut.is_some_and(|limit| stream.token_events() >= limit) {
+            return End::Cut;
+        }
     }
 }
 
+/// A provider frame, the body's end, or how reading it failed.
+type Read<E> = Result<Option<Result<hyper::body::Frame<Bytes>, E>>, tokio::time::error::Elapsed>;
+
 /// The next provider frame within `wait`, or `None` as soon as the hop closes.
-async fn next_frame(
-    body: &mut Incoming,
+async fn next_frame<B>(
+    body: &mut B,
     tx: &mpsc::Sender<Bytes>,
     wait: Duration,
-) -> Option<
-    Result<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>, tokio::time::error::Elapsed>,
-> {
+) -> Option<Read<B::Error>>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
     let closed = tx.closed();
     let frame = tokio::time::timeout(wait, body.frame());
     tokio::pin!(closed, frame);
@@ -342,16 +397,24 @@ fn timings(attempt: &Attempt, headers_at: Duration, marks: &Marks, tokens: u32) 
 }
 
 /// The report: usage, the provider's model id, whether it ended, and its last finish reason as
-/// written (C8: `"error"` tells the router the generation failed).
+/// written (C8: `"error"` tells the router the generation failed). A cut answer has no usage: the
+/// router bills its own count.
 fn meta(
     totals: &Totals,
-    end: End,
+    (end, cut_short): (End, bool),
     timings: ProxyTimings,
     group: GroupNow,
     finish: Option<String>,
 ) -> Meta {
+    // A cut answer ended at the customer's limit: whole, its finish `length` (ours), and no usage,
+    // since the provider's covers only what it had sent. One that had already failed stays failed
+    // (Codex, 5 Dec).
+    let errored = totals.errors > 0 || finish.as_deref() == Some("error");
+    let cut_whole = cut_short && !errored;
+    let finish = if cut_whole { Some("length".to_owned()) } else { finish };
+    let ended = totals.complete() || cut_whole;
     let usage = match totals.usage {
-        Some(Ok(tokens)) => Some(hop_usage(&tokens)),
+        Some(Ok(tokens)) if !cut_short => Some(hop_usage(&tokens)),
         _ => None,
     };
     Meta {
@@ -359,7 +422,7 @@ fn meta(
         raw_model: totals.raw_model.map(|m| m.as_str().to_owned()).filter(|m| model_id_ok(m)),
         // The shared test (a finish reason or [DONE], no error event), a clean close, and not a
         // generation the provider itself ended with "error" (C8).
-        complete: totals.complete() && end == End::Closed && finish.as_deref() != Some("error"),
+        complete: ended && end == End::Closed && finish.as_deref() != Some("error"),
         finish,
         timings,
         group,
@@ -409,6 +472,77 @@ mod tests {
         let usage = hop_usage(&tokens);
         assert_eq!((usage.output, usage.reasoning), (50, 30));
         assert_eq!(usage.tokens(), Ok(tokens), "the router reads back what the provider said");
+    }
+
+    /// One provider chunk of Kimi: reasoning for the first two, answer text after.
+    fn kimi_chunk(i: u32) -> Bytes {
+        let delta = if i < 2 {
+            format!(r#"{{"reasoning_content":"r{i} "}}"#)
+        } else {
+            format!(r#"{{"content":"t{i} "}}"#)
+        };
+        Bytes::from(format!(
+            "data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"model\":\"kimi-k3.1-pro\",\
+             \"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":null}}]}}\n\n"
+        ))
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_at_its_limit_closes_the_provider_and_ends_whole_without_usage() {
+        let cleaner = model_cleaner(Model::KimiK31Pro).unwrap();
+        let mut stream = ProxyStream::new(cleaner, "kimi-k3.1-pro", sn46_hop::sse::EVENT_BYTES_MAX);
+        stream.cut_at(3);
+        let (provider, body) = crate::channel::channel();
+        for i in 0..10 {
+            provider.send(kimi_chunk(i)).await.unwrap();
+        }
+        let (tx, mut rx) = mpsc::channel(64);
+        let hop = Hop { tx: &tx, started: Instant::now() };
+        let mut marks = Marks::default();
+        let (end, cut) = answer(&mut stream, &mut None, (body, Some(3)), hop, &mut marks).await;
+        assert_eq!((end, cut), (End::Closed, true));
+        assert!(provider.is_closed(), "the provider's stream is closed, not read on");
+        drop(tx);
+        let mut sent = Vec::new();
+        while let Some(bytes) = rx.recv().await {
+            sent.extend_from_slice(&bytes);
+        }
+        let sent = String::from_utf8(sent).unwrap();
+        let reasoning = sent.matches(r#""reasoning_content":"r"#).count();
+        let content = sent.matches(r#""content":"t"#).count();
+        assert_eq!((reasoning, content), (2, 1), "reasoning counts toward the limit: {sent}");
+        assert!(
+            sent.contains(r#""finish_reason":"length""#) && sent.ends_with(DONE_TEXT),
+            "{sent}"
+        );
+        let group = GroupNow { id: 1, capacity: 1, in_flight: 0 };
+        let report = meta(stream.totals(), (end, cut), ProxyTimings::default(), group, None);
+        assert!(report.complete && report.usage.is_none(), "whole, billed by the router's count");
+        assert_eq!(report.finish.as_deref(), Some("length"));
+    }
+
+    const DONE_TEXT: &str = "data: [DONE]\n\n";
+
+    #[test]
+    fn a_cut_drops_the_providers_partial_usage_and_never_hides_an_error() {
+        let counts =
+            sn46_types::units::TokenCounts { prompt: 120, cached: 0, completion: 3, reasoning: 2 };
+        let usage = Some(Ok(sn46_types::units::Tokens::new(counts).unwrap()));
+        let group = GroupNow { id: 1, capacity: 1, in_flight: 0 };
+        let report = |totals: &Totals, finish: Option<&str>| {
+            let finish = finish.map(str::to_owned);
+            meta(totals, (End::Closed, true), ProxyTimings::default(), group, finish)
+        };
+        // A provider that reports usage on every chunk: its count stops where the cut did.
+        let cut = report(&Totals { usage, ..Totals::default() }, None);
+        assert!(cut.complete && cut.usage.is_none(), "{cut:?}");
+        assert_eq!(cut.finish.as_deref(), Some("length"));
+        // An error before the cut stays a failure, not a whole `length` answer.
+        let failed = report(&Totals { errors: 1, usage, ..Totals::default() }, None);
+        assert!(!failed.complete && failed.usage.is_none(), "{failed:?}");
+        assert_ne!(failed.finish.as_deref(), Some("length"));
+        let failed = report(&Totals::default(), Some("error"));
+        assert!(!failed.complete && failed.finish.as_deref() == Some("error"), "{failed:?}");
     }
 
     #[test]
