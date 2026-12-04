@@ -1,5 +1,6 @@
 //! One whitelisted provider in this proxy: its table entry, the URL it is called at, the miner's
-//! keys for it, their groups and learned capacity, and the rewrite built from its entry once.
+//! keys for it, and per model it serves (ADR 0028) the keys' groups and learned capacity and the
+//! rewrite built once from the model's row.
 //!
 //! A router names a group by its slot number: [`group_id`] packs the provider's code and the
 //! group's first key, so a slot names exactly one group of one provider for this boot (P0 §3).
@@ -9,8 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sn46_groups::runway::Balances;
 use sn46_groups::{Choice, GroupView, KEYS_MAX, KeyId, Pool};
-use sn46_providers::Entry;
-use sn46_types::ids::{Provider, SlotNo};
+use sn46_providers::{Entry, ModelEntry};
+use sn46_types::ids::{Model, Provider, SlotNo};
 use sn46_wire::rewrite::{Rewrite, RewriteConfig};
 
 use crate::config::{ApiKey, ProviderKeys};
@@ -21,13 +22,54 @@ pub struct Upstream {
     /// The entry's URL; in the dev image the fake provider's from `SN46_FAKE_URL`.
     pub url: String,
     pub keys: Vec<ApiKey>,
-    pub pool: Mutex<Pool>,
+    /// One per model served, in `Model` order: a provider's limits are per model (DeepInfra's
+    /// 200 in flight are per model per account), so each has its own groups and capacity.
+    pub models: Vec<ModelUpstream>,
     /// Its keys' accounts and their runway (ADR 0027); empty without a balance endpoint.
     pub balances: Mutex<Balances>,
     /// Per key, how its last balance read failed: 0 when it answered, else 1 + the status (0 for
     /// no answer). `balance_unread` is logged when this changes to a failure, not every read.
     pub unread: [AtomicU32; KEYS_MAX],
+}
+
+/// One model at one provider: its table row, its keys' groups and the rewrite made from the row.
+#[derive(Debug)]
+pub struct ModelUpstream {
+    pub entry: &'static ModelEntry,
+    pub pool: Mutex<Pool>,
     pub rewrite: Rewrite,
+}
+
+impl ModelUpstream {
+    fn new(
+        provider: &Entry,
+        entry: &'static ModelEntry,
+        keys: usize,
+    ) -> Result<Self, UpstreamError> {
+        entry.debug_check();
+        let (start, max) = (u32::from(provider.capacity_start), u32::from(provider.capacity_max));
+        let pool =
+            Pool::new(keys, start, max).map_err(|_| UpstreamError::Pool(provider.provider))?;
+        let rewrite = Rewrite::new(RewriteConfig {
+            upstream_model: entry.upstream_model,
+            limit_key: provider.limit_key,
+            remove: provider.remove,
+            allow: Some(entry.request_allow),
+            body_bytes_max: usize::try_from(provider.body_bytes_max).unwrap_or(0),
+            thinking_on: sn46_providers::thinking_on(entry.model),
+        })
+        .map_err(|_| UpstreamError::Rewrite(provider.provider))?;
+        Ok(Self { entry, pool: Mutex::new(pool), rewrite })
+    }
+
+    pub const fn model(&self) -> Model {
+        self.entry.model
+    }
+
+    /// The pool, even after a panic elsewhere poisoned its lock: its state is checked on every use.
+    pub fn pool(&self) -> std::sync::MutexGuard<'_, Pool> {
+        self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -46,20 +88,19 @@ impl Upstream {
     pub fn new(keys: ProviderKeys, url: String) -> Result<Self, UpstreamError> {
         let ProviderKeys { entry, keys } = keys;
         entry.debug_check();
-        let pool =
-            Pool::new(keys.len(), u32::from(entry.capacity_start), u32::from(entry.capacity_max))
-                .map_err(|_| UpstreamError::Pool(entry.provider))?;
-        let rewrite = Rewrite::new(RewriteConfig {
-            upstream_model: entry.upstream_model,
-            limit_key: entry.limit_key,
-            remove: entry.remove,
-            allow: Some(entry.request_allow),
-            body_bytes_max: usize::try_from(entry.body_bytes_max).unwrap_or(0),
-        })
-        .map_err(|_| UpstreamError::Rewrite(entry.provider))?;
+        let models = entry
+            .models
+            .iter()
+            .map(|row| ModelUpstream::new(&entry, row, keys.len()))
+            .collect::<Result<Vec<_>, _>>()?;
         let balances = Mutex::new(Balances::new());
         let unread = std::array::from_fn(|_| AtomicU32::new(0));
-        Ok(Self { entry, url, keys, pool: Mutex::new(pool), balances, unread, rewrite })
+        Ok(Self { entry, url, keys, models, balances, unread })
+    }
+
+    /// The model's upstream, when this provider serves it here.
+    pub fn model(&self, model: Model) -> Option<&ModelUpstream> {
+        self.models.iter().find(|m| m.model() == model)
     }
 
     /// Records how `id`'s balance read went (`None`: it answered); true when a failure is new,
@@ -72,19 +113,14 @@ impl Upstream {
         self.keys.get(usize::from(id.get()))
     }
 
-    /// The pool, even after a panic elsewhere poisoned its lock: its state is checked on every use.
-    pub fn pool(&self) -> std::sync::MutexGuard<'_, Pool> {
-        self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     pub fn balances(&self) -> std::sync::MutexGuard<'_, Balances> {
         self.balances.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A key for the next request, never one whose account is about to run dry.
-    pub fn choose(&self, now_ms: u64) -> Choice {
+    /// A key for the next request of `model`, never one whose account is about to run dry.
+    pub fn choose(&self, model: &ModelUpstream, now_ms: u64) -> Choice {
         let closed = self.balances().closed(self.keys.len(), now_ms);
-        self.pool().choose_skipping(now_ms, closed)
+        model.pool().choose_skipping(now_ms, closed)
     }
 }
 

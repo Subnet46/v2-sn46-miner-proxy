@@ -8,12 +8,12 @@ use sn46_hop::format::Completion;
 use sn46_log::events::ProxyEvent;
 use sn46_log::sink::Logger;
 use sn46_recall::Recall;
-use sn46_types::ids::{Hotkey, Provider, ProxyIdentity};
+use sn46_types::ids::{Hotkey, Model, Provider, ProxyIdentity};
 use sn46_types::trust::PublicKey;
 
 use crate::dstack::Dstack;
 use crate::egress::Egress;
-use crate::upstream::Upstream;
+use crate::upstream::{ModelUpstream, Upstream};
 
 /// Attempts the completion memory keeps (20 minutes of RouterPlus traffic with room to spare).
 pub const RECALL_ENTRIES: usize = 1 << 17;
@@ -79,6 +79,13 @@ impl App {
     /// The upstream of `provider`, if the miner gave keys for it.
     pub fn upstream(&self, provider: Provider) -> Option<&Upstream> {
         self.upstreams.iter().find(|up| up.entry.provider == provider)
+    }
+
+    /// The upstream of `provider` and its `model`, if the miner gave keys for it and it serves
+    /// the model here.
+    pub fn served(&self, provider: Provider, model: Model) -> Option<(&Upstream, &ModelUpstream)> {
+        let up = self.upstream(provider)?;
+        Some((up, up.model(model)?))
     }
 
     pub fn recall(&self) -> std::sync::MutexGuard<'_, Recall> {

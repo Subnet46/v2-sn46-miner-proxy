@@ -18,8 +18,8 @@ use sn46_hop::http::{FAULT_MESSAGE_BYTES_MAX, PROVIDER_FAULT_STATUS, ProviderFau
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
 use sn46_types::attest::Envelope;
-use sn46_types::ids::Model;
-use sn46_types::request::{OutputLimit, ServingMode};
+use sn46_types::ids::{Model, Provider};
+use sn46_types::request::OutputLimit;
 use sn46_wire::rewrite::{Outgoing, RewriteError};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -29,8 +29,11 @@ use crate::pump::{Attempt, pump};
 use crate::reservation::Reservation;
 use crate::server::{UPLOAD_DEADLINE, json, read_body};
 use crate::upload::{Claimed, Watch, read_attempt};
-use crate::upstream::{Upstream, group_id, group_of};
+use crate::upstream::{ModelUpstream, Upstream, group_id, group_of};
 use crate::{Body, clock};
+
+/// A provider the miner gave keys for and one model it serves here.
+pub type Served<'a> = (&'a Upstream, &'a ModelUpstream);
 
 /// The most bytes read of a provider's error answer.
 pub const ERROR_BODY_BYTES_MAX: usize = 64 * 1024;
@@ -63,19 +66,21 @@ pub async fn chat(
         }
     };
     let verified = started.elapsed();
-    let Some(up) = group_of(envelope.slot).and_then(|(provider, _)| app.upstream(provider)) else {
-        let provider = group_of(envelope.slot).map(|(p, _)| p);
+    let model = Model::DeepSeekV41Flash;
+    let provider = group_of(envelope.slot).map(|(p, _)| p);
+    let Some(served) = provider.and_then(|p| app.served(p, model)) else {
         app.counters.refused();
         return match provider {
             Some(provider) => refusal(Refused::NoKey { provider }),
             None => refusal(refused(sn46_hop::accept::Refusal::Malformed)),
         };
     };
-    let Ok(outgoing) = outgoing(&envelope) else {
+    let Ok(outgoing) = outgoing(&envelope, model) else {
         return fault(&ProviderFault { status: 400, message: "invalid output limit".into() });
     };
+    let (up, mu) = served;
     let mut rewritten = Vec::new();
-    match up.rewrite.apply(&body, outgoing, &mut rewritten) {
+    match mu.rewrite.apply(&body, outgoing, &mut rewritten) {
         Ok(_) => {}
         Err(RewriteError::TooLarge) => {
             app.counters.refused();
@@ -86,8 +91,8 @@ pub async fn chat(
         }
     }
     let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-    let attempt = Attempt { envelope, started, verified, body_bytes };
-    call(app, up, attempt, Bytes::from(rewritten)).await
+    let attempt = Attempt { envelope, model, started, verified, body_bytes };
+    call(app, served, attempt, Bytes::from(rewritten)).await
 }
 
 /// The attempt's share of the body budget and its whole body, or why it is refused. Watched
@@ -119,21 +124,26 @@ async fn arrive(
     }
 }
 
-/// What the provider is asked for: thinking off, the envelope's limit, always streamed.
-fn outgoing(envelope: &Envelope) -> Result<Outgoing, sn46_types::request::RequestError> {
+/// What the provider is asked for: the model's serving mode (ADR 0028), the envelope's limit,
+/// always streamed.
+fn outgoing(
+    envelope: &Envelope,
+    model: Model,
+) -> Result<Outgoing, sn46_types::request::RequestError> {
     let limit = OutputLimit::new(envelope.limit_tokens, false)?;
-    Ok(Outgoing { mode: ServingMode::ThinkingOff, limit, stream: true })
+    Ok(Outgoing { mode: model.mode(), limit, stream: true })
 }
 
 /// Chooses a key and calls the provider; streams its answer back, or says why not.
-async fn call(app: &Arc<App>, up: &Upstream, attempt: Attempt, body: Bytes) -> Response<Body> {
+async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes) -> Response<Body> {
+    let (up, mu) = served;
     let now_ms = clock::now_ms();
-    let choice = up.choose(now_ms);
+    let choice = up.choose(mu, now_ms);
     let id = match choice {
         Choice::Key(id) => id,
         Choice::Busy => {
             app.counters.refused();
-            return refusal(Refused::Busy { group: busiest(up, now_ms) });
+            return refusal(Refused::Busy { group: busiest(up.entry.provider, mu, now_ms) });
         }
         Choice::NoLiveKey => {
             app.counters.refused();
@@ -141,7 +151,7 @@ async fn call(app: &Arc<App>, up: &Upstream, attempt: Attempt, body: Bytes) -> R
         }
     };
     // From here every way out gives the key back, a dropped future included.
-    let reservation = Reservation::new(app.clone(), up.entry.provider, id, attempt);
+    let reservation = Reservation::new(app.clone(), (up.entry.provider, mu.model()), id, attempt);
     let Some(key) = up.key(id) else {
         reservation.finish(Outcome::Failed);
         return fault(&ProviderFault { status: 0, message: "no key".into() });
@@ -154,7 +164,7 @@ async fn call(app: &Arc<App>, up: &Upstream, attempt: Attempt, body: Bytes) -> R
             fault(&ProviderFault { status: 0, message: "the provider could not be reached".into() })
         }
         Ok(response) if response.status() != StatusCode::OK => {
-            provider_refused(app, (up, reservation), &attempt, response).await
+            provider_refused(app, (served, reservation), &attempt, response).await
         }
         Ok(response) => {
             let headers_at = attempt.started.elapsed();
@@ -168,10 +178,11 @@ async fn call(app: &Arc<App>, up: &Upstream, attempt: Attempt, body: Bytes) -> R
 /// The provider answered with an error status before any answer byte.
 async fn provider_refused(
     app: &App,
-    (up, reservation): (&Upstream, Reservation),
+    (served, reservation): (Served<'_>, Reservation),
     attempt: &Attempt,
     response: hyper::Response<Incoming>,
 ) -> Response<Body> {
+    let (up, mu) = served;
     let id = reservation.id();
     let status = response.status().as_u16();
     let retry_after_ms = response
@@ -188,8 +199,8 @@ async fn provider_refused(
     .ok()
     .flatten()
     .unwrap_or_default();
-    let message = scrub(up, id, &text);
-    let group = up
+    let message = scrub(served, id, &text);
+    let group = mu
         .pool()
         .group_view(id, clock::now_ms())
         .map_or(0, |v| crate::upstream::view_id(up.entry.provider, &v));
@@ -216,18 +227,16 @@ async fn provider_refused(
     fault(&ProviderFault { status, message })
 }
 
-/// A provider's error text with the key cut out, then scrubbed of provider names (ADR 0011).
-fn scrub(up: &Upstream, id: KeyId, text: &[u8]) -> String {
+/// A provider's error text with the key cut out, then scrubbed of provider names and the model's
+/// upstream id (ADR 0011).
+fn scrub((up, mu): Served<'_>, id: KeyId, text: &[u8]) -> String {
     let raw = String::from_utf8_lossy(text);
     let raw = match up.key(id) {
         Some(key) => raw.replace(key.expose(), "[key]"),
         None => raw.into_owned(),
     };
-    let scrubbed = sn46_types::error::Scrubbed::from_provider(
-        &raw,
-        Model::DeepSeekV41Flash,
-        up.entry.upstream_model,
-    );
+    let scrubbed =
+        sn46_types::error::Scrubbed::from_provider(&raw, mu.model(), mu.entry.upstream_model);
     let mut message = scrubbed.as_str().to_owned();
     let mut cut = message.len().min(FAULT_MESSAGE_BYTES_MAX);
     while !message.is_char_boundary(cut) {
@@ -237,9 +246,9 @@ fn scrub(up: &Upstream, id: KeyId, text: &[u8]) -> String {
     message
 }
 
-/// A call through `id` ended: the pool learns from it.
-pub fn done(app: &App, up: &Upstream, id: KeyId, outcome: Outcome) {
-    let learned = up.pool().done(id, outcome, clock::now_ms());
+/// A call through `id` ended: the model's pool learns from it.
+pub fn done(app: &App, (up, mu): Served<'_>, id: KeyId, outcome: Outcome) {
+    let learned = mu.pool().done(id, outcome, clock::now_ms());
     if let Some(sn46_groups::Learned::Merged { kept, capacity, .. }) = learned {
         let group = group_id(up.entry.provider, kept);
         let keys = u32::try_from(up.keys.len()).unwrap_or(u32::MAX);
@@ -263,12 +272,12 @@ fn remember_failed(app: &App, up: &Upstream, id: KeyId, attempt: &Attempt) {
     app.remember(sn46_recall::entry(&attempt.envelope, served, clock::now_ms()));
 }
 
-/// The fullest group of `up`, as a `busy` refusal reports it.
-fn busiest(up: &Upstream, now_ms: u64) -> GroupNow {
-    let views = up.pool().groups(now_ms);
+/// The fullest group of `mu`, as a `busy` refusal reports it.
+fn busiest(provider: Provider, mu: &ModelUpstream, now_ms: u64) -> GroupNow {
+    let views = mu.pool().groups(now_ms);
     let view = views.iter().max_by_key(|v| v.in_flight);
     view.map_or(GroupNow { id: 0, capacity: 0, in_flight: 0 }, |v| GroupNow {
-        id: crate::upstream::view_id(up.entry.provider, v),
+        id: crate::upstream::view_id(provider, v),
         capacity: v.capacity,
         in_flight: v.in_flight,
     })

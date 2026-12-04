@@ -24,8 +24,9 @@ pub const HEARTBEAT: Duration = Duration::from_secs(60);
 pub fn groups(app: &App, now_ms: u64) -> Vec<GroupRow> {
     let mut rows = Vec::new();
     for up in &app.upstreams {
+        let Some(launch) = up.model(sn46_types::ids::Model::DeepSeekV41Flash) else { continue };
         // The pool's lock ends here, before the balances' is taken (one lock at a time).
-        let views = up.pool().groups(now_ms);
+        let views = launch.pool().groups(now_ms);
         for view in views {
             let runway = up.balances().group_runway(view.members, now_ms);
             rows.push(GroupRow {
@@ -38,6 +39,7 @@ pub fn groups(app: &App, now_ms: u64) -> Vec<GroupRow> {
                 closed_until_ms: view.closed_until_ms,
                 runway_secs: runway.map(|(secs, _)| secs),
                 runway_at_ms: runway.map(|(_, read_at)| read_at),
+                models: Vec::new(),
             });
         }
     }
@@ -54,6 +56,7 @@ pub fn state(app: &App) -> Response<Body> {
         groups: groups(app, clock::now_ms()),
         // This build reads snapshots with reference cards (ADR 0027): control waits for it.
         reads_reference: true,
+        reads_multimodel: false,
     };
     match state.to_body() {
         Ok(body) => json(StatusCode::OK, body),

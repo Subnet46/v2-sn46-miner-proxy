@@ -105,8 +105,11 @@ fn account_of(read: &sn46_providers::Balance, id: KeyId) -> u64 {
     read.account.unwrap_or(u64::from(id.get()))
 }
 
+/// The group `id` is in for the provider's first model: a log names the key's group, and a key's
+/// account is the same for every model.
 fn group_of(up: &Upstream, id: KeyId) -> u16 {
-    let view = up.pool().group_view(id, clock::now_ms());
+    let Some(first) = up.models.first() else { return 0 };
+    let view = first.pool().group_view(id, clock::now_ms());
     view.map_or(0, |v| crate::upstream::view_id(up.entry.provider, &v))
 }
 

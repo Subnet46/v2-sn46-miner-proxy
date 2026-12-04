@@ -14,7 +14,7 @@ use sn46_hop::format::{CompletionStatus, FIRST, GroupNow, HopUsage, Meta};
 use sn46_log::events::ProxyEvent;
 use sn46_log::trace::ProxyTimings;
 use sn46_types::attest::Envelope;
-use sn46_types::ids::Model;
+use sn46_types::ids::{Model, Provider};
 use sn46_wire::clean::{CleanConfig, Cleaner};
 use sn46_wire::document::Assembler;
 use sn46_wire::stream::{ProxyStream, Totals};
@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use crate::clock;
 use crate::reservation::Reservation;
 use crate::upload::Claimed;
-use crate::upstream::{Upstream, group_id};
+use crate::upstream::{ModelUpstream, group_id};
 
 /// No provider byte for this long: the provider is gone (P0 §2).
 pub const IDLE: Duration = Duration::from_secs(120);
@@ -37,6 +37,8 @@ pub const FIRST_TOKEN_MAX: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Copy)]
 pub struct Attempt {
     pub envelope: Envelope,
+    /// The model asked for (ADR 0028).
+    pub model: Model,
     pub started: Instant,
     /// From arrival to the envelope's acceptance.
     pub verified: Duration,
@@ -62,13 +64,13 @@ struct Marks {
     last_token: Option<Duration>,
 }
 
-/// The cleaner for one answer: our model id, the provider's response allow list, our shape, and a
-/// completion id made from the request id.
-fn cleaner(up: &Upstream, envelope: &Envelope) -> Option<Cleaner> {
+/// The cleaner for one answer: our model id, the response allow list of the model's serving mode,
+/// our shape, and a completion id made from the request id.
+fn cleaner(model: Model, envelope: &Envelope) -> Option<Cleaner> {
     let mut cleaner = Cleaner::new(CleanConfig {
-        public_model: Model::DeepSeekV41Flash.public_id(),
+        public_model: model.public_id(),
         strip: &[],
-        keep_only: Some(up.entry.keep_only),
+        keep_only: Some(sn46_providers::response_allow(model.mode())),
         keep_comments: false,
         force_shape: true,
     })
@@ -87,14 +89,16 @@ pub async fn pump(
 ) {
     let app = reservation.app().clone();
     let id = reservation.id();
-    let (Some(up), (response, headers_at)) = (reservation.upstream(), provider) else { return };
-    let Some(cleaner) = cleaner(up, &attempt.envelope) else {
+    let (Some((up, mu)), (response, headers_at)) = (reservation.upstream(), provider) else {
+        return;
+    };
+    let Some(cleaner) = cleaner(mu.model(), &attempt.envelope) else {
         reservation.finish(Outcome::Failed);
         return;
     };
     let mut stream =
-        ProxyStream::new(cleaner, up.entry.returned_model, sn46_hop::sse::EVENT_BYTES_MAX);
-    if up.entry.output_floor > attempt.envelope.limit_tokens {
+        ProxyStream::new(cleaner, mu.entry.returned_model, sn46_hop::sse::EVENT_BYTES_MAX);
+    if mu.entry.output_floor > attempt.envelope.limit_tokens {
         stream.cut_at(attempt.envelope.limit_tokens);
     }
     let mut assembler = (!attempt.envelope.stream).then(Assembler::new);
@@ -107,7 +111,7 @@ pub async fn pump(
     if end == End::Closed && assembler.is_some() {
         end = send_document(assembler.as_ref(), hop).await;
     }
-    let group = group_now(up, id);
+    let group = group_now(up.entry.provider, mu, id);
     let timings = timings(&attempt, headers_at, &marks, stream.token_events());
     let meta = meta(stream.totals(), end, timings, group, stream.cleaner().last_finish());
     if end != End::HopLost && !hop.send(Bytes::from(meta_line(&meta))).await {
@@ -169,15 +173,13 @@ fn status(end: End, meta: &Meta) -> CompletionStatus {
     }
 }
 
-/// The group a key belongs to, as the meta reports it.
-fn group_now(up: &Upstream, id: KeyId) -> GroupNow {
-    let view = up.pool().group_view(id, clock::now_ms());
-    view.map_or(GroupNow { id: group_id(up.entry.provider, id), capacity: 0, in_flight: 0 }, |v| {
-        GroupNow {
-            id: crate::upstream::view_id(up.entry.provider, &v),
-            capacity: v.capacity,
-            in_flight: v.in_flight,
-        }
+/// The group a key belongs to for the model, as the meta reports it.
+fn group_now(provider: Provider, mu: &ModelUpstream, id: KeyId) -> GroupNow {
+    let view = mu.pool().group_view(id, clock::now_ms());
+    view.map_or(GroupNow { id: group_id(provider, id), capacity: 0, in_flight: 0 }, |v| GroupNow {
+        id: crate::upstream::view_id(provider, &v),
+        capacity: v.capacity,
+        in_flight: v.in_flight,
     })
 }
 
@@ -348,6 +350,7 @@ fn meta(
             prompt: tokens.prompt(),
             cached: tokens.cached(),
             output: tokens.completion(),
+            reasoning: 0,
         }),
         _ => None,
     };
