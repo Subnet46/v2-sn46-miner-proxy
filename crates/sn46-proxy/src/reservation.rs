@@ -48,13 +48,13 @@ impl Reservation {
 
     /// The upstream the key belongs to, and the model it was chosen for.
     pub fn upstream(&self) -> Option<(&Upstream, &ModelUpstream)> {
-        self.app.served(self.provider, self.model)
+        self.app.reserved(self.provider, self.model)
     }
 
     /// The call ended: the pool learns from `outcome`. Remembering the attempt is the caller's.
     pub fn finish(mut self, outcome: Outcome) {
         self.open = false;
-        if let Some(served) = self.app.served(self.provider, self.model) {
+        if let Some(served) = self.app.reserved(self.provider, self.model) {
             done(&self.app, served, self.id, outcome);
         }
     }
@@ -69,7 +69,7 @@ impl Drop for Reservation {
         let attempt = self.attempt;
         let ids = Claimed::from_envelope(&attempt.envelope);
         self.app.log(&ids.cancelled("provider", attempt.body_bytes, attempt.started.elapsed()));
-        let Some(served) = self.app.served(self.provider, self.model) else { return };
+        let Some(served) = self.app.reserved(self.provider, self.model) else { return };
         done(&self.app, served, self.id, Outcome::Failed);
         let served = sn46_recall::Served {
             provider: self.provider,

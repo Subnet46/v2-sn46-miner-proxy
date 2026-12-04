@@ -90,6 +90,16 @@ impl App {
         Some((up, up.model(model)?))
     }
 
+    /// The upstream and pool a reservation was made in, even if the model no longer serves.
+    pub fn reserved(
+        &self,
+        provider: Provider,
+        model: Model,
+    ) -> Option<(&Upstream, &ModelUpstream)> {
+        let up = self.upstream(provider)?;
+        Some((up, up.pool(model)?))
+    }
+
     pub fn rates(&self) -> std::sync::MutexGuard<'_, crate::model::Rates> {
         self.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

@@ -70,6 +70,7 @@ async fn start(config: Config) -> Result<(), String> {
     app.log(&ProxyEvent::Started { identity: app.identity, slots });
     tokio::spawn(sn46_proxy::memory::heartbeat(app.clone()));
     tokio::spawn(sn46_proxy::balance::poll(app.clone()));
+    tokio::spawn(sn46_proxy::probe::probe_all(app.clone()));
     server::run(app, server::listen_addr(&config), key.server)
         .await
         .map_err(|e| format!("listener: {e}"))

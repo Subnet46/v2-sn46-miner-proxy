@@ -14,8 +14,8 @@ use sn46_proxy::devclient::{Client, attempt_headers};
 use sn46_proxy::upstream::group_id;
 use sn46_types::attest::{Envelope, Route};
 use sn46_types::ids::{
-    AttemptNo, CustomerId, Payee, Provider, ProxyIdentity, RateVersion, RequestId, RouterInstance,
-    SlotNo, UnixSecs,
+    AttemptNo, CustomerId, Model, Payee, Provider, ProxyIdentity, RateVersion, RequestId,
+    RouterInstance, SlotNo, UnixSecs,
 };
 use sn46_types::money::Funding;
 use sn46_types::upstream::Billing;
@@ -236,4 +236,77 @@ async fn a_stream_ended_by_done_without_a_finish_reason_is_complete_and_rated_by
     let page = client.completions(&kit.router_key, &query(me, KIT_ROUTER)).await.unwrap();
     let page = CompletionsPage::from_body(&page.body).unwrap();
     assert_eq!(page_status(&page, 7), Some(CompletionStatus::Complete));
+}
+
+/// A proxy on the fake provider with `proxy_vars` added, its snapshot carrying a card per model.
+async fn four_models(
+    fake_vars: &[(&str, &str)],
+    proxy_vars: &[(&str, String)],
+) -> (Kit, common::Fake, common::Proxy, Client) {
+    let kit = Kit::new(&Seeds::random().unwrap(), now()).unwrap();
+    let fake = common::fake(fake_vars);
+    let mut vars =
+        vec![("SN46_KEYS_FAKE", "fake-key-0001".to_owned()), ("SN46_FAKE_URL", fake.url.clone())];
+    vars.extend_from_slice(proxy_vars);
+    let proxy = common::proxy(&hex(&kit.root_public()), &vars);
+    let mut client = Client::connect(proxy.addr).await.unwrap();
+    assert_eq!(client.present(&kit.issuer, &kit.router).await.unwrap(), 204);
+    assert_eq!(client.snapshot(common::four_models(&kit, 1)).await.unwrap(), 204);
+    (kit, fake, proxy, client)
+}
+
+fn models_of(state: &sn46_hop::format::State) -> Vec<Model> {
+    state.groups[0].models.iter().map(|m| m.model).collect()
+}
+
+#[tokio::test]
+async fn state_lists_each_model_a_group_serves_with_its_own_capacity() {
+    let (_kit, _fake, _proxy, mut client) = four_models(&[], &[]).await;
+    let state = client.state().await.unwrap().unwrap();
+    assert!(state.reads_multimodel);
+    assert_eq!(state.groups.len(), 1, "one key, one group");
+    assert_eq!(models_of(&state), Model::ALL, "every model of the fake's row");
+    let group = &state.groups[0];
+    assert!(group.models.iter().all(|m| m.capacity == 64 && m.in_flight == 0));
+    assert_eq!(group.capacity, 4 * 64, "the group's capacity is its models' total");
+    // The miner names two: only they are served.
+    let named = [("SN46_MODELS_FAKE", "kimi-k3.1-pro,deepseek-v4.1-flash-1017".to_owned())];
+    let (_kit, _fake, _proxy, mut client) = four_models(&[], &named).await;
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!(models_of(&state), [Model::DeepSeekV41Flash, Model::KimiK31Pro]);
+}
+
+#[tokio::test]
+async fn a_model_the_boot_probe_finds_unserved_is_left_out_and_the_others_serve() {
+    let fake_vars = [("SN46_FAKE_MISSING", "qwen3.8-27b"), ("SN46_FAKE_TOKEN_MS", "1")];
+    let (kit, fake, proxy, mut client) = four_models(&fake_vars, &[]).await;
+    let line = proxy.logged("ProviderError").unwrap();
+    assert!(line.contains("provider=fake status=404"), "{line}");
+    assert!(line.contains("probe qwen3.8-27b refused: left out"), "{line}");
+    let state = client.state().await.unwrap().unwrap();
+    let others = [Model::DeepSeekV41Flash, Model::Glm53Flash, Model::KimiK31Pro];
+    assert_eq!(models_of(&state), others);
+    let me = ProxyIdentity(client.peer_spki);
+    let before = common::requests(&fake);
+    let qwen = br#"{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"hi"}]}"#;
+    let asked = model_envelope(me, 20, Model::Qwen38_27b, qwen);
+    let refused = client.attempt(&kit.router_key, &asked, qwen).await.unwrap();
+    assert_eq!(
+        Refused::from_body(&refused.body).unwrap(),
+        Refused::NoKey { provider: Provider::Fake }
+    );
+    assert_eq!(common::requests(&fake), before, "no provider call for a model left out");
+    let glm = br#"{"model":"glm-5.3-flash","messages":[{"role":"user","content":"hi"}]}"#;
+    let asked = model_envelope(me, 21, Model::Glm53Flash, glm);
+    let served = client.attempt(&kit.router_key, &asked, glm).await.unwrap();
+    assert_eq!(served.status, 200);
+    let meta = sn46_proxy::devclient::read_hop(&served.body).meta.unwrap();
+    assert!(meta.complete && meta.usage.unwrap().reasoning > 0, "GLM thinks");
+}
+
+fn model_envelope(to: ProxyIdentity, request: u128, model: Model, body: &[u8]) -> Envelope {
+    let mut envelope = envelope(to, request);
+    envelope.body_sha256 = sn46_proxy::devclient::body_hash(body);
+    envelope.billing.rate = common::rate_of(model);
+    envelope
 }

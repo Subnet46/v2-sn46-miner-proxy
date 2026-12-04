@@ -6,44 +6,100 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::{HeaderMap, Response, StatusCode};
-use sn46_hop::format::{GroupRow, QUERY_LEN, State};
+use sn46_groups::{GroupView, KEYS_MAX, KeyId};
+use sn46_hop::format::{GroupRow, ModelRow, QUERY_LEN, State};
 use sn46_hop::http::SIGNATURE_HEADER;
 use sn46_log::events::ProxyEvent;
+use sn46_types::ids::{Model, Provider};
 
 use crate::admit::{Presented, header, refused};
 use crate::app::App;
 use crate::chat::refusal;
 use crate::server::{json, status};
-use crate::upstream::view_id;
+use crate::upstream::{ModelUpstream, Upstream, view_id};
 use crate::{Body, IMAGE_VERSION, clock};
 
 /// How often the heartbeat is logged.
 pub const HEARTBEAT: Duration = Duration::from_secs(60);
 
-/// Every group of every provider, as `/v1/state` shows them.
+/// Every group of every provider, as `/v1/state` shows them: each with the models it serves and
+/// their own capacity (ADR 0028), its capacity and in-flight their totals.
 pub fn groups(app: &App, now_ms: u64) -> Vec<GroupRow> {
     let mut rows = Vec::new();
     for up in &app.upstreams {
-        let Some(launch) = up.model(sn46_types::ids::Model::DeepSeekV41Flash) else { continue };
-        // The pool's lock ends here, before the balances' is taken (one lock at a time).
-        let views = launch.pool().groups(now_ms);
-        for view in views {
-            let runway = up.balances().group_runway(view.members, now_ms);
-            rows.push(GroupRow {
-                id: view_id(up.entry.provider, &view),
-                provider: up.entry.provider,
-                keys: view.keys,
-                keys_dead: view.keys_dead,
-                capacity: view.capacity,
-                in_flight: view.in_flight,
-                closed_until_ms: view.closed_until_ms,
-                runway_secs: runway.map(|(secs, _)| secs),
-                runway_at_ms: runway.map(|(_, read_at)| read_at),
-                models: Vec::new(),
-            });
+        let mut provider: Vec<(GroupRow, u8)> = Vec::new();
+        for mu in &up.models {
+            for view in serving(up, mu, now_ms) {
+                add(&mut provider, up.entry.provider, mu.model(), &view);
+            }
+        }
+        for (mut row, members) in provider {
+            // The pools' locks are let go before the balances' is taken (one lock at a time).
+            let runway = up.balances().group_runway(members, now_ms);
+            row.runway_secs = runway.map(|(secs, _)| secs);
+            row.runway_at_ms = runway.map(|(_, read_at)| read_at);
+            rows.push(row);
         }
     }
     rows
+}
+
+/// The groups of `mu`'s pool with at least one key the model was not left out for.
+fn serving(up: &Upstream, mu: &ModelUpstream, now_ms: u64) -> Vec<GroupView> {
+    let left_out = mu.left_out();
+    let pool = mu.pool();
+    let mut members = [0u8; KEYS_MAX];
+    for index in 0..up.keys.len() {
+        let Some(id) = KeyId::new(u8::try_from(index).unwrap_or(u8::MAX)) else { continue };
+        let first = pool.group_view(id, now_ms).map(|v| usize::from(v.first.get()));
+        if let Some(mask) = first.and_then(|first| members.get_mut(first)) {
+            *mask |= 1u8.checked_shl(u32::from(id.get())).unwrap_or(0);
+        }
+    }
+    let serves =
+        |v: &GroupView| members.get(usize::from(v.first.get())).is_some_and(|m| m & !left_out != 0);
+    pool.groups(now_ms).into_iter().filter(serves).collect()
+}
+
+/// Adds one model's group to the provider's rows: a new row, or the model in the row of the same
+/// id (the pools of two models may group the keys apart).
+fn add(rows: &mut Vec<(GroupRow, u8)>, provider: Provider, model: Model, view: &GroupView) {
+    let id = view_id(provider, view);
+    let served = ModelRow {
+        model,
+        capacity: view.capacity,
+        in_flight: view.in_flight,
+        closed_until_ms: view.closed_until_ms,
+    };
+    let Some((row, members)) = rows.iter_mut().find(|(row, _)| row.id == id) else {
+        let row = GroupRow {
+            id,
+            provider,
+            keys: view.keys,
+            keys_dead: view.keys_dead,
+            capacity: view.capacity,
+            in_flight: view.in_flight,
+            closed_until_ms: view.closed_until_ms,
+            runway_secs: None,
+            runway_at_ms: None,
+            models: vec![served],
+        };
+        rows.push((row, view.members));
+        return;
+    };
+    if view.keys > row.keys {
+        (row.keys, row.keys_dead) = (view.keys, view.keys_dead);
+    }
+    row.capacity = row.capacity.saturating_add(view.capacity);
+    row.in_flight = row.in_flight.saturating_add(view.in_flight);
+    // Closed only while every model's group is.
+    row.closed_until_ms = match (row.closed_until_ms, view.closed_until_ms) {
+        (0, _) | (_, 0) => 0,
+        (a, b) => a.min(b),
+    };
+    *members |= view.members;
+    row.models.push(served);
+    debug_assert!(row.keys_dead <= row.keys);
 }
 
 /// `GET /v1/state`: who this proxy is and what each group can carry now. Also the heartbeat.
@@ -56,7 +112,8 @@ pub fn state(app: &App) -> Response<Body> {
         groups: groups(app, clock::now_ms()),
         // This build reads snapshots with reference cards (ADR 0027): control waits for it.
         reads_reference: true,
-        reads_multimodel: false,
+        // This build reads the four-model snapshot and serves the model a rate names (ADR 0028).
+        reads_multimodel: true,
     };
     match state.to_body() {
         Ok(body) => json(StatusCode::OK, body),

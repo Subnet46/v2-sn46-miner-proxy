@@ -6,7 +6,7 @@
 //! group's first key, so a slot names exactly one group of one provider for this boot (P0 §3).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use sn46_groups::runway::Balances;
 use sn46_groups::{Choice, GroupView, KEYS_MAX, KeyId, Pool};
@@ -38,6 +38,9 @@ pub struct ModelUpstream {
     pub entry: &'static ModelEntry,
     pub pool: Mutex<Pool>,
     pub rewrite: Rewrite,
+    /// The keys the boot probe found the provider does not serve the model with, bit `i` for key
+    /// `i` (ADR 0028): never chosen for it, and their groups do not list it.
+    pub left_out: AtomicU8,
 }
 
 impl ModelUpstream {
@@ -59,7 +62,18 @@ impl ModelUpstream {
             thinking_on: sn46_providers::thinking_on(entry.model),
         })
         .map_err(|_| UpstreamError::Rewrite(provider.provider))?;
-        Ok(Self { entry, pool: Mutex::new(pool), rewrite })
+        Ok(Self { entry, pool: Mutex::new(pool), rewrite, left_out: AtomicU8::new(0) })
+    }
+
+    /// The keys left out for this model.
+    pub fn left_out(&self) -> u8 {
+        self.left_out.load(Ordering::Relaxed)
+    }
+
+    /// Leaves key `id` out for this model.
+    pub fn leave_out(&self, id: KeyId) {
+        let bit = 1u8.checked_shl(u32::from(id.get())).unwrap_or(0);
+        self.left_out.fetch_or(bit, Ordering::Relaxed);
     }
 
     pub const fn model(&self) -> Model {
@@ -78,6 +92,8 @@ pub enum UpstreamError {
     Pool(Provider),
     #[error("{0:?}: the rewrite could not be made from the table entry")]
     Rewrite(Provider),
+    #[error("{0:?}: none of the models its keys are to serve is in its table entry")]
+    NoModel(Provider),
     /// Dev image only: a release binary never names the fake provider's variable.
     #[cfg(feature = "dev")]
     #[error("{0:?}: no URL (the fake provider needs SN46_FAKE_URL)")]
@@ -86,21 +102,37 @@ pub enum UpstreamError {
 
 impl Upstream {
     pub fn new(keys: ProviderKeys, url: String) -> Result<Self, UpstreamError> {
-        let ProviderKeys { entry, keys } = keys;
+        let ProviderKeys { entry, keys, models } = keys;
         entry.debug_check();
         let models = entry
             .models
             .iter()
+            .filter(|row| models.contains(&row.model))
             .map(|row| ModelUpstream::new(&entry, row, keys.len()))
             .collect::<Result<Vec<_>, _>>()?;
+        if models.is_empty() {
+            return Err(UpstreamError::NoModel(entry.provider));
+        }
         let balances = Mutex::new(Balances::new());
         let unread = std::array::from_fn(|_| AtomicU32::new(0));
         Ok(Self { entry, url, keys, models, balances, unread })
     }
 
-    /// The model's upstream, when this provider serves it here.
+    /// The model's upstream, when this provider serves it here with at least one key.
     pub fn model(&self, model: Model) -> Option<&ModelUpstream> {
+        self.models.iter().find(|m| m.model() == model && self.serves(m))
+    }
+
+    /// `model`'s pool whether or not it still serves: an attempt already holding one of its keys
+    /// releases it and is remembered even after the model was left out (Codex, 5 Dec).
+    pub fn pool(&self, model: Model) -> Option<&ModelUpstream> {
         self.models.iter().find(|m| m.model() == model)
+    }
+
+    /// Whether `model` was left out for none, or only some, of the keys.
+    pub fn serves(&self, model: &ModelUpstream) -> bool {
+        let all = 1u16.checked_shl(u32::try_from(self.keys.len()).unwrap_or(16)).unwrap_or(0);
+        u16::from(model.left_out()) != all.wrapping_sub(1)
     }
 
     /// Records how `id`'s balance read went (`None`: it answered); true when a failure is new,
@@ -120,7 +152,7 @@ impl Upstream {
     /// A key for the next request of `model`, never one whose account is about to run dry.
     pub fn choose(&self, model: &ModelUpstream, now_ms: u64) -> Choice {
         let closed = self.balances().closed(self.keys.len(), now_ms);
-        model.pool().choose_skipping(now_ms, closed)
+        model.pool().choose_skipping(now_ms, closed | model.left_out())
     }
 }
 
@@ -198,5 +230,18 @@ mod tests {
             }
         }
         assert_eq!(group_of(SlotNo::new(1).unwrap()), None, "code 0 is no provider");
+    }
+
+    #[test]
+    fn a_model_left_out_after_a_key_was_reserved_still_has_its_pool() {
+        let entry = sn46_providers::entry(Provider::DeepInfra).unwrap();
+        let key = ApiKey::parse("sk-test-0000000000000000").unwrap();
+        let keys = ProviderKeys { entry, keys: vec![key], models: vec![Model::KimiK31Pro] };
+        let up = Upstream::new(keys, "http://127.0.0.1:1/".to_owned()).unwrap();
+        let kimi = up.model(Model::KimiK31Pro).unwrap();
+        kimi.leave_out(KeyId::new(0).unwrap());
+        assert!(up.model(Model::KimiK31Pro).is_none(), "no new attempt goes to it");
+        assert!(up.pool(Model::KimiK31Pro).is_some(), "the attempt holding a key releases it");
+        assert!(up.pool(Model::Qwen38_27b).is_none(), "a model never configured has no pool");
     }
 }

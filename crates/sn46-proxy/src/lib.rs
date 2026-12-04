@@ -23,6 +23,7 @@ pub mod dstack;
 pub mod egress;
 pub mod memory;
 pub mod model;
+pub mod probe;
 pub mod pump;
 pub mod reservation;
 pub mod server;

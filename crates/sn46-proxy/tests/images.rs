@@ -1,13 +1,16 @@
 //! The image's environment contract (GRILL Q3): `allowed_envs` and the miner's compose file name
-//! exactly the hotkey and one key variable per whitelisted provider, and a release build reads
-//! nothing else.
+//! exactly the hotkey, one key variable per whitelisted provider and one models variable per
+//! whitelisted provider (ADR 0028), and a release build reads nothing else.
 
-use sn46_proxy::config::{HOTKEY_VAR, KEYS_PREFIX};
+use sn46_proxy::config::{HOTKEY_VAR, KEYS_PREFIX, MODELS_PREFIX};
 
 fn expected() -> Vec<String> {
     let mut names = vec![HOTKEY_VAR.to_owned()];
     for provider in sn46_providers::WHITELISTED {
         names.push(format!("{KEYS_PREFIX}{}", provider.as_str().to_ascii_uppercase()));
+    }
+    for provider in sn46_providers::WHITELISTED {
+        names.push(format!("{MODELS_PREFIX}{}", provider.as_str().to_ascii_uppercase()));
     }
     names
 }

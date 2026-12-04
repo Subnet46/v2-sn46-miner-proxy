@@ -1,15 +1,20 @@
-//! What the proxy reads from its environment: the miner's keys (`SN46_KEYS_<PROVIDER>`) and its
-//! public hotkey (`SN46_HOTKEY`), and nothing else (Niki's rule, P0 §8). No endpoint, model id or
-//! limit can be set: those are compiled in (`sn46-providers`). The dev image also reads the fake
-//! provider's URL, the simulator socket, the listen address and a test root.
+//! What the proxy reads from its environment: the miner's keys (`SN46_KEYS_<PROVIDER>`), the
+//! models it serves with them (`SN46_MODELS_<PROVIDER>`, optional: every model the provider is
+//! whitelisted for, ADR 0028) and its public hotkey (`SN46_HOTKEY`), and nothing else (Niki's rule,
+//! P0 §8). No endpoint, model id or limit can be set: those are compiled in (`sn46-providers`). The
+//! dev image also reads the fake provider's URL, the simulator socket, the listen address and a
+//! test root.
 //!
 //! Pure: [`Config::from_vars`] takes the variables as an iterator, so every rule is testable.
 
 use sn46_hop::format::KEYS_PER_PROVIDER_MAX;
 use sn46_providers::Entry;
-use sn46_types::ids::{Hotkey, Provider};
+use sn46_types::ids::{Hotkey, Model, Provider};
 
 pub const KEYS_PREFIX: &str = "SN46_KEYS_";
+/// The models a provider's keys serve: names as customers write them (`kimi-k3.1-pro`), comma
+/// separated. Absent or empty: every model the provider's table row lists.
+pub const MODELS_PREFIX: &str = "SN46_MODELS_";
 pub const HOTKEY_VAR: &str = "SN46_HOTKEY";
 /// Keys in one variable are separated by commas.
 pub const KEY_SEPARATOR: char = ',';
@@ -30,7 +35,7 @@ impl std::fmt::Debug for ApiKey {
 }
 
 impl ApiKey {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         let ok = (KEY_BYTES_MIN..=KEY_BYTES_MAX).contains(&raw.len())
             && raw.bytes().all(|b| b.is_ascii_graphic() && b != b',');
         ok.then(|| Self(raw.to_owned()))
@@ -41,11 +46,13 @@ impl ApiKey {
     }
 }
 
-/// The keys of one whitelisted provider, in the order given.
+/// The keys of one whitelisted provider, in the order given, and the models they serve, in
+/// `Model` order: each is probed at boot and left out where it fails.
 #[derive(Debug, Clone)]
 pub struct ProviderKeys {
     pub entry: Entry,
     pub keys: Vec<ApiKey>,
+    pub models: Vec<Model>,
 }
 
 /// What the dev image reads besides keys and hotkey.
@@ -88,6 +95,8 @@ pub enum ConfigError {
     NoKeys,
     #[error("more than {VARS_MAX} environment variables")]
     TooManyVars,
+    #[error("{var} names a model we do not serve, or one this provider is not whitelisted for")]
+    BadModel { var: String },
 }
 
 impl Config {
@@ -102,6 +111,7 @@ impl Config {
     pub fn from_vars(vars: impl Iterator<Item = (String, String)>) -> Result<Self, ConfigError> {
         let mut hotkey = None;
         let mut providers: Vec<ProviderKeys> = Vec::new();
+        let mut declared: Vec<(Provider, String, String)> = Vec::new();
         let mut ignored = Vec::new();
         #[cfg(feature = "dev")]
         let mut dev = DevConfig::default();
@@ -114,8 +124,14 @@ impl Config {
             } else if let Some(upper) = name.strip_prefix(KEYS_PREFIX) {
                 match entry_for(upper) {
                     Some(entry) => {
-                        providers.push(ProviderKeys { entry, keys: keys(&name, &value)? })
+                        let models = entry.models.iter().map(|m| m.model).collect();
+                        providers.push(ProviderKeys { entry, keys: keys(&name, &value)?, models });
                     }
+                    None => ignored.push(name),
+                }
+            } else if let Some(upper) = name.strip_prefix(MODELS_PREFIX) {
+                match entry_for(upper) {
+                    Some(entry) => declared.push((entry.provider, name, value)),
                     None => ignored.push(name),
                 }
             } else {
@@ -130,7 +146,14 @@ impl Config {
         if providers.is_empty() {
             return Err(ConfigError::NoKeys);
         }
+        for (provider, var, value) in declared {
+            match providers.iter_mut().find(|p| p.entry.provider == provider) {
+                Some(keys) => keys.models = models(&keys.entry, &var, &value)?,
+                None => ignored.push(var),
+            }
+        }
         debug_assert!(providers.iter().all(|p| p.keys.len() <= KEYS_PER_PROVIDER_MAX));
+        debug_assert!(providers.iter().all(|p| !p.models.is_empty()));
         Ok(Self {
             hotkey,
             providers,
@@ -139,6 +162,23 @@ impl Config {
             dev,
         })
     }
+}
+
+/// The models `value` names for `entry`'s keys, in `Model` order; every model the entry lists when
+/// it names none.
+fn models(entry: &Entry, var: &str, value: &str) -> Result<Vec<Model>, ConfigError> {
+    let mut out = Vec::with_capacity(Model::ALL.len());
+    for name in value.split(KEY_SEPARATOR).map(str::trim).filter(|n| !n.is_empty()) {
+        let model = Model::from_request(name).filter(|m| entry.model(*m).is_some());
+        out.push(model.ok_or_else(|| ConfigError::BadModel { var: var.to_owned() })?);
+    }
+    if out.is_empty() {
+        out.extend(entry.models.iter().map(|m| m.model));
+    }
+    out.sort_unstable();
+    out.dedup();
+    debug_assert!(out.len() <= Model::ALL.len());
+    Ok(out)
 }
 
 #[cfg(feature = "dev")]
@@ -238,6 +278,30 @@ mod tests {
             Config::from_vars(vars(&[("SN46_HOTKEY", ALICE), ("SN46_KEYS_ENGY", &nine)])),
             Err(ConfigError::TooManyKeys { .. })
         ));
+    }
+
+    #[test]
+    fn a_provider_serves_every_model_of_its_row_unless_the_miner_names_some() {
+        let config = Config::from_vars(vars(&[
+            ("SN46_MODELS_ENGY", "kimi-k3.1-pro, deepseek-ai/DeepSeek-V4.1-Flash-1017,"),
+            ("SN46_HOTKEY", ALICE),
+            ("SN46_KEYS_ENGY", "kkkkkkkkkk"),
+            ("SN46_KEYS_SURPLUS", "kkkkkkkkkk"),
+            ("SN46_MODELS_DEEPINFRA", "glm-5.3-flash"),
+        ]))
+        .unwrap();
+        let surplus = [Model::DeepSeekV41Flash, Model::Glm53Flash, Model::KimiK31Pro];
+        assert_eq!(config.providers[0].models, surplus, "Surplus's row: no Qwen");
+        assert_eq!(config.providers[1].models, [Model::DeepSeekV41Flash, Model::KimiK31Pro]);
+        assert_eq!(config.ignored, ["SN46_MODELS_DEEPINFRA"], "no DeepInfra keys");
+        for wrong in ["gpt-9", "qwen3.8-27b"] {
+            let refused = Config::from_vars(vars(&[
+                ("SN46_HOTKEY", ALICE),
+                ("SN46_KEYS_SURPLUS", "kkkkkkkkkk"),
+                ("SN46_MODELS_SURPLUS", wrong),
+            ]));
+            assert!(matches!(refused, Err(ConfigError::BadModel { .. })), "{wrong}");
+        }
     }
 
     #[cfg(not(feature = "dev"))]

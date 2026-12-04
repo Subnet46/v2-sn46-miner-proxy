@@ -64,17 +64,22 @@ struct Marks {
     last_token: Option<Duration>,
 }
 
-/// The cleaner for one answer: our model id, the response allow list of the model's serving mode,
-/// our shape, and a completion id made from the request id.
-fn cleaner(model: Model, envelope: &Envelope) -> Option<Cleaner> {
-    let mut cleaner = Cleaner::new(CleanConfig {
+/// The cleaner for `model`'s answers: our model id, the response allow list of the model's serving
+/// mode, our shape.
+pub fn model_cleaner(model: Model) -> Option<Cleaner> {
+    Cleaner::new(CleanConfig {
         public_model: model.public_id(),
         strip: &[],
         keep_only: Some(sn46_providers::response_allow(model.mode())),
         keep_comments: false,
         force_shape: true,
     })
-    .ok()?;
+    .ok()
+}
+
+/// The cleaner for one answer, with a completion id made from the request id.
+fn cleaner(model: Model, envelope: &Envelope) -> Option<Cleaner> {
+    let mut cleaner = model_cleaner(model)?;
     let id = format!("chatcmpl-{}", sn46_hop::http::hex(&envelope.request.to_bytes()));
     cleaner.set_completion_id(&id).ok()?;
     Some(cleaner)
