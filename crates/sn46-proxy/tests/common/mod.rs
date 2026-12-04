@@ -152,3 +152,27 @@ fn proxy_once(root_hex: &str, vars: &[(&str, String)]) -> Proxy {
     let child = command.spawn().unwrap();
     Proxy { child, addr, log }
 }
+
+/// One plain HTTP/1.1 exchange with the fake provider, the whole answer as text (head, chunk
+/// framing and body).
+pub fn http(port: u16, method: &str, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: fake\r\nconnection: close\r\n\
+         content-length: {}\r\n\r\n",
+        body.len()
+    );
+    tcp.write_all(head.as_bytes()).unwrap();
+    tcp.write_all(body.as_bytes()).unwrap();
+    let mut answer = String::new();
+    tcp.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+/// How many chat requests the fake provider has had.
+pub fn requests(fake: &Fake) -> u64 {
+    let answer = http(fake.port, "GET", "/requests", "");
+    answer.split("\r\n\r\n").nth(1).unwrap().trim().parse().unwrap()
+}
