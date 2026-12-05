@@ -168,7 +168,9 @@ pub fn render(template: &str, release: &ReleaseRecord) -> Result<String, Autoupd
 }
 
 /// The `phala` command that updates `cvm` in place to the rendered compose at `compose`. No `-e`:
-/// the CVM keeps its encrypted environment (the provider keys and `SN46_HOTKEY`).
+/// the CVM keeps its encrypted environment (the provider keys and `SN46_HOTKEY`). No pre-launch
+/// script, as the README deploys: the policy's compose hashes are measured without one, and the
+/// CLI's default script would change the hash and fail attestation after the update.
 pub fn deploy_argv(phala: &str, cvm: &str, compose: &Path) -> Vec<String> {
     debug_assert!(!cvm.is_empty());
     vec![
@@ -178,6 +180,7 @@ pub fn deploy_argv(phala: &str, cvm: &str, compose: &Path) -> Vec<String> {
         cvm.to_owned(),
         "-c".into(),
         compose.display().to_string(),
+        "--no-pre-launch-script".into(),
         "--wait".into(),
     ]
 }
@@ -256,5 +259,6 @@ mod tests {
         assert!(render("image: none\n", &r).is_err());
         let argv = deploy_argv("phala", "cvm-1", Path::new("/tmp/c.yml"));
         assert!(!argv.iter().any(|a| a == "-e"), "the encrypted env is kept");
+        assert!(argv.iter().any(|a| a == "--no-pre-launch-script"), "the measured compose is kept");
     }
 }
