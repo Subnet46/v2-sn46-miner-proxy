@@ -68,7 +68,10 @@ async fn probe_one(app: Arc<App>, upstream: usize, model: usize, key: usize) {
 /// One probe request through key `id`, read until its answer names a model.
 async fn ask(app: &App, up: &Upstream, mu: &ModelUpstream, id: KeyId) -> Found {
     let (Some(key), Some(body)) = (up.key(id), probe_body(mu)) else { return Found::Serves };
-    let Ok(response) = app.egress.send(&up.url, key, body).await else { return Found::Serves };
+    let Ok(response) = app.egress.send(&up.url, key, body, crate::egress::HEADERS_TIMEOUT).await
+    else {
+        return Found::Serves;
+    };
     let status = response.status().as_u16();
     if status != 200 {
         return if cannot_serve(status) {

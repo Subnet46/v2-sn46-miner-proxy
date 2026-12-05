@@ -35,6 +35,13 @@ pub const LONGEST: Duration = Duration::from_secs(15 * 60);
 /// past it no router still waits, and the group's slot is freed.
 pub const FIRST_TOKEN_MAX: Duration = Duration::from_secs(60);
 
+/// `wait` plus the time `model`'s slowest provider takes to read the attempt's prompt, on the
+/// router's bound (ADR 0028): the provider's headers and first token may wait for it.
+pub fn with_prefill(wait: Duration, model: Model, attempt: &Attempt) -> Duration {
+    let prefill = model.prefill_ms(u64::from(attempt.envelope.billing.prompt_bound));
+    wait.saturating_add(Duration::from_millis(prefill))
+}
+
 /// An accepted attempt and when its steps happened.
 #[derive(Debug, Clone, Copy)]
 pub struct Attempt {
@@ -118,7 +125,8 @@ pub async fn pump(
     }
     let mut assembler = (!attempt.envelope.stream).then(Assembler::new);
     let mut marks = Marks::default();
-    let hop = Hop { tx: &tx, started: attempt.started };
+    let first_token_max = with_prefill(FIRST_TOKEN_MAX, mu.model(), &attempt);
+    let hop = Hop { tx: &tx, started: attempt.started, first_token_max };
     let body = response.into_body();
     let (mut end, cut_short) =
         answer(&mut stream, &mut assembler, (body, cut), hop, &mut marks).await;
@@ -168,12 +176,18 @@ pub fn pool_outcome(end: End, complete: bool) -> Outcome {
 
 /// How long the next provider read may wait: the idle limit (or what is left of the first-token
 /// wait), never past the stream's lifetime; `None` when that is over (Codex pass 2).
-pub fn read_wait(first_sent: bool, waited: Duration) -> Option<Duration> {
+pub fn read_wait(
+    first_sent: bool,
+    waited: Duration,
+    first_token_max: Duration,
+) -> Option<Duration> {
     let left = LONGEST.checked_sub(waited).filter(|left| !left.is_zero())?;
+    // Before the first token only the first-token budget bounds the wait: a quiet provider may
+    // read a long prompt for longer than [`IDLE`] (Codex, 5 Dec).
     let idle = if first_sent {
         IDLE
     } else {
-        IDLE.min(FIRST_TOKEN_MAX.checked_sub(waited).filter(|w| !w.is_zero())?)
+        first_token_max.checked_sub(waited).filter(|w| !w.is_zero())?
     };
     Some(idle.min(left))
 }
@@ -205,6 +219,8 @@ fn group_now(provider: Provider, mu: &ModelUpstream, id: KeyId) -> GroupNow {
 struct Hop<'a> {
     tx: &'a mpsc::Sender<Bytes>,
     started: Instant,
+    /// [`FIRST_TOKEN_MAX`] plus the prompt's prefill on the router's bound (ADR 0028).
+    first_token_max: Duration,
 }
 
 impl Hop<'_> {
@@ -269,7 +285,7 @@ where
     let mut out = Vec::new();
     let mut first_sent = false;
     loop {
-        let Some(wait) = read_wait(first_sent, started.elapsed()) else {
+        let Some(wait) = read_wait(first_sent, started.elapsed(), hop.first_token_max) else {
             return End::Broken;
         };
         // A router that gives up closes the hop: noticed at once, also while nothing is sent yet
@@ -497,7 +513,7 @@ mod tests {
             provider.send(kimi_chunk(i)).await.unwrap();
         }
         let (tx, mut rx) = mpsc::channel(64);
-        let hop = Hop { tx: &tx, started: Instant::now() };
+        let hop = Hop { tx: &tx, started: Instant::now(), first_token_max: FIRST_TOKEN_MAX };
         let mut marks = Marks::default();
         let (end, cut) = answer(&mut stream, &mut None, (body, Some(3)), hop, &mut marks).await;
         assert_eq!((end, cut), (End::Closed, true));
@@ -555,12 +571,21 @@ mod tests {
 
     #[test]
     fn a_read_never_waits_past_the_stream_lifetime() {
+        let read_wait = |sent, waited| read_wait(sent, waited, FIRST_TOKEN_MAX);
         assert_eq!(read_wait(true, Duration::ZERO), Some(IDLE));
         let near_end = LONGEST - Duration::from_secs(5);
         assert_eq!(read_wait(true, near_end), Some(Duration::from_secs(5)));
         assert_eq!(read_wait(true, LONGEST), None);
         assert_eq!(read_wait(false, FIRST_TOKEN_MAX), None);
         assert_eq!(read_wait(false, Duration::from_secs(50)), Some(Duration::from_secs(10)));
+        // A long prompt's prefill lengthens the first-token wait (ADR 0028).
+        let long = FIRST_TOKEN_MAX + Duration::from_secs(75);
+        let waited = FIRST_TOKEN_MAX + Duration::from_secs(5);
+        assert_eq!(super::read_wait(false, waited, long), Some(Duration::from_secs(70)));
+        // Past IDLE too: 300,000 thinking-model tokens give 150 s of prefill.
+        let longer = FIRST_TOKEN_MAX + Duration::from_secs(150);
+        assert_eq!(super::read_wait(false, Duration::ZERO, longer), Some(longer));
+        assert!(longer > IDLE);
     }
 
     #[tokio::test]

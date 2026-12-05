@@ -187,7 +187,8 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
         reservation.finish(Outcome::Failed);
         return fault(&ProviderFault { status: 0, message: "no key".into() });
     };
-    match app.egress.send(&up.url, key, body).await {
+    let wait = crate::pump::with_prefill(crate::egress::HEADERS_TIMEOUT, mu.model(), &attempt);
+    match app.egress.send(&up.url, key, body, wait).await {
         Err(_) => {
             reservation.finish(Outcome::Failed);
             app.counters.provider_error();

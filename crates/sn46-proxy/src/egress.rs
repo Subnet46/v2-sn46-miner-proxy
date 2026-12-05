@@ -93,12 +93,14 @@ impl Egress {
         tokio::time::timeout(HEADERS_TIMEOUT, read).await.map_err(|_| EgressError::Timeout)?
     }
 
-    /// Posts `body` to `url` with `key`, and waits for the provider's headers.
+    /// Posts `body` to `url` with `key`, and waits `wait` for the provider's headers: some
+    /// providers send none until they have read the whole prompt (Engy, ADR 0028).
     pub async fn send(
         &self,
         url: &str,
         key: &ApiKey,
         body: Bytes,
+        wait: Duration,
     ) -> Result<hyper::Response<Incoming>, EgressError> {
         let request = Request::post(url)
             .header("authorization", format!("Bearer {}", key.expose()))
@@ -106,7 +108,7 @@ impl Egress {
             .header("accept", "text/event-stream")
             .body(Full::new(body))
             .map_err(|_| EgressError::Request)?;
-        match tokio::time::timeout(HEADERS_TIMEOUT, self.client.request(request)).await {
+        match tokio::time::timeout(wait, self.client.request(request)).await {
             Err(_) => Err(EgressError::Timeout),
             Ok(Err(_)) => Err(EgressError::Unreachable),
             Ok(Ok(response)) => Ok(response),
