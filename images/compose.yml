@@ -1,11 +1,9 @@
 # The miner's compose file (P4, GRILL Q3). The image is pinned by digest; the only environment the
-# enclave takes is the miner's keys, the models each provider's keys serve (optional, ADR 0028) and
-# the hotkey (`allowed_envs`, the names in allowed_envs.txt).
-# The digest is the current release image; `sn46-miner autoupdate` takes a copy with the digest
-# replaced by the placeholder the README names, and fills in each newer signed release.
+# enclave takes is the miner's keys and hotkey (`allowed_envs`, the names in allowed_envs.txt).
+# Replace IMAGE_DIGEST with the digest of the published release image.
 services:
   sn46-proxy:
-    image: ghcr.io/subnet46/sn46-proxy@sha256:daf8bbf6b7d705f21f3603214d5e184b1235913231838d1ea54cc0d808a8c6ac
+    image: ghcr.io/subnet46/sn46-proxy@sha256:80a20eae8de30c56316025c5ffe266d2d33c60d7e2088eaba2ba1adf47426c38
     restart: always
     ports:
       - "8443:8443"
@@ -19,9 +17,3 @@ services:
       - SN46_KEYS_OPENSCALE
       - SN46_KEYS_ENGY
       - SN46_KEYS_REDPILL
-      - SN46_MODELS_DEEPINFRA
-      - SN46_MODELS_CHEAPERINFERENCE
-      - SN46_MODELS_SURPLUS
-      - SN46_MODELS_OPENSCALE
-      - SN46_MODELS_ENGY
-      - SN46_MODELS_REDPILL
