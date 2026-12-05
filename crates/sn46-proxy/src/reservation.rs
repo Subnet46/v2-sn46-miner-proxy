@@ -9,27 +9,33 @@ use std::sync::Arc;
 
 use sn46_groups::{KeyId, Outcome};
 use sn46_hop::format::CompletionStatus;
-use sn46_types::ids::Provider;
+use sn46_types::ids::{Model, Provider};
 
 use crate::app::App;
 use crate::chat::done;
 use crate::clock;
 use crate::pump::Attempt;
 use crate::upload::Claimed;
-use crate::upstream::{Upstream, group_id};
+use crate::upstream::{ModelUpstream, Upstream, group_id};
 
 #[derive(Debug)]
 pub struct Reservation {
     app: Arc<App>,
     provider: Provider,
+    model: Model,
     id: KeyId,
     attempt: Attempt,
     open: bool,
 }
 
 impl Reservation {
-    pub fn new(app: Arc<App>, provider: Provider, id: KeyId, attempt: Attempt) -> Self {
-        Self { app, provider, id, attempt, open: true }
+    pub fn new(
+        app: Arc<App>,
+        (provider, model): (Provider, Model),
+        id: KeyId,
+        attempt: Attempt,
+    ) -> Self {
+        Self { app, provider, model, id, attempt, open: true }
     }
 
     pub const fn id(&self) -> KeyId {
@@ -40,16 +46,16 @@ impl Reservation {
         &self.app
     }
 
-    /// The upstream the key belongs to.
-    pub fn upstream(&self) -> Option<&Upstream> {
-        self.app.upstream(self.provider)
+    /// The upstream the key belongs to, and the model it was chosen for.
+    pub fn upstream(&self) -> Option<(&Upstream, &ModelUpstream)> {
+        self.app.reserved(self.provider, self.model)
     }
 
     /// The call ended: the pool learns from `outcome`. Remembering the attempt is the caller's.
     pub fn finish(mut self, outcome: Outcome) {
         self.open = false;
-        if let Some(up) = self.app.upstream(self.provider) {
-            done(&self.app, up, self.id, outcome);
+        if let Some(served) = self.app.reserved(self.provider, self.model) {
+            done(&self.app, served, self.id, outcome);
         }
     }
 }
@@ -63,8 +69,8 @@ impl Drop for Reservation {
         let attempt = self.attempt;
         let ids = Claimed::from_envelope(&attempt.envelope);
         self.app.log(&ids.cancelled("provider", attempt.body_bytes, attempt.started.elapsed()));
-        let Some(up) = self.app.upstream(self.provider) else { return };
-        done(&self.app, up, self.id, Outcome::Failed);
+        let Some(served) = self.app.reserved(self.provider, self.model) else { return };
+        done(&self.app, served, self.id, Outcome::Failed);
         let served = sn46_recall::Served {
             provider: self.provider,
             group: group_id(self.provider, self.id),

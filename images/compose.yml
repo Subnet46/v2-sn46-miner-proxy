@@ -1,5 +1,6 @@
 # The miner's compose file (P4, GRILL Q3). The image is pinned by digest; the only environment the
-# enclave takes is the miner's keys and hotkey (`allowed_envs`, the names in allowed_envs.txt).
+# enclave takes is the miner's keys, the models each provider's keys serve (optional, ADR 0028) and
+# the hotkey (`allowed_envs`, the names in allowed_envs.txt).
 # The digest is the current release image; `sn46-miner autoupdate` takes a copy with the digest
 # replaced by the placeholder the README names, and fills in each newer signed release.
 services:
@@ -18,3 +19,9 @@ services:
       - SN46_KEYS_OPENSCALE
       - SN46_KEYS_ENGY
       - SN46_KEYS_REDPILL
+      - SN46_MODELS_DEEPINFRA
+      - SN46_MODELS_CHEAPERINFERENCE
+      - SN46_MODELS_SURPLUS
+      - SN46_MODELS_OPENSCALE
+      - SN46_MODELS_ENGY
+      - SN46_MODELS_REDPILL

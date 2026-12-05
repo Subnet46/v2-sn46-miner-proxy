@@ -63,12 +63,44 @@ impl Egress {
         Ok(Self { client })
     }
 
-    /// Posts `body` to `url` with `key`, and waits for the provider's headers.
+    /// Reads `url` with `key` (a balance endpoint, ADR 0027): the status and, for a 200, at most
+    /// `max` bytes of the answer, all within [`HEADERS_TIMEOUT`].
+    pub async fn get(
+        &self,
+        url: &str,
+        key: &ApiKey,
+        max: usize,
+    ) -> Result<(u16, Bytes), EgressError> {
+        use http_body_util::{BodyExt, Limited};
+        let request = Request::get(url)
+            .header("authorization", format!("Bearer {}", key.expose()))
+            .header("accept", "application/json")
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| EgressError::Request)?;
+        let read = async {
+            let response =
+                self.client.request(request).await.map_err(|_| EgressError::Unreachable)?;
+            let status = response.status().as_u16();
+            // Only a 200's body is read: a 402 counts from its headers, whatever its body does
+            // (Codex review).
+            if status != 200 {
+                return Ok((status, Bytes::new()));
+            }
+            let body = Limited::new(response.into_body(), max).collect().await;
+            let body = body.map_err(|_| EgressError::Unreachable)?.to_bytes();
+            Ok((status, body))
+        };
+        tokio::time::timeout(HEADERS_TIMEOUT, read).await.map_err(|_| EgressError::Timeout)?
+    }
+
+    /// Posts `body` to `url` with `key`, and waits `wait` for the provider's headers: some
+    /// providers send none until they have read the whole prompt (Engy, ADR 0028).
     pub async fn send(
         &self,
         url: &str,
         key: &ApiKey,
         body: Bytes,
+        wait: Duration,
     ) -> Result<hyper::Response<Incoming>, EgressError> {
         let request = Request::post(url)
             .header("authorization", format!("Bearer {}", key.expose()))
@@ -76,7 +108,7 @@ impl Egress {
             .header("accept", "text/event-stream")
             .body(Full::new(body))
             .map_err(|_| EgressError::Request)?;
-        match tokio::time::timeout(HEADERS_TIMEOUT, self.client.request(request)).await {
+        match tokio::time::timeout(wait, self.client.request(request)).await {
             Err(_) => Err(EgressError::Timeout),
             Ok(Err(_)) => Err(EgressError::Unreachable),
             Ok(Ok(response)) => Ok(response),

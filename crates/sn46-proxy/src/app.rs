@@ -8,12 +8,12 @@ use sn46_hop::format::Completion;
 use sn46_log::events::ProxyEvent;
 use sn46_log::sink::Logger;
 use sn46_recall::Recall;
-use sn46_types::ids::{Hotkey, Provider, ProxyIdentity};
+use sn46_types::ids::{Hotkey, Model, Provider, ProxyIdentity};
 use sn46_types::trust::PublicKey;
 
 use crate::dstack::Dstack;
 use crate::egress::Egress;
-use crate::upstream::Upstream;
+use crate::upstream::{ModelUpstream, Upstream};
 
 /// Attempts the completion memory keeps (20 minutes of RouterPlus traffic with room to spare).
 pub const RECALL_ENTRIES: usize = 1 << 17;
@@ -35,6 +35,8 @@ pub struct App {
     /// check to the version update, so two forwarded snapshots are applied one after the other
     /// (Codex pass 1).
     pub snapshot_version: Mutex<u64>,
+    /// The rate cards of the snapshots taken, and the model each names (ADR 0028).
+    pub rates: Mutex<crate::model::Rates>,
     /// The memory all attempt bodies may hold at once.
     pub budget: crate::budget::Budget,
     /// One per provider the miner gave keys for, in provider order.
@@ -79,6 +81,27 @@ impl App {
     /// The upstream of `provider`, if the miner gave keys for it.
     pub fn upstream(&self, provider: Provider) -> Option<&Upstream> {
         self.upstreams.iter().find(|up| up.entry.provider == provider)
+    }
+
+    /// The upstream of `provider` and its `model`, if the miner gave keys for it and it serves
+    /// the model here.
+    pub fn served(&self, provider: Provider, model: Model) -> Option<(&Upstream, &ModelUpstream)> {
+        let up = self.upstream(provider)?;
+        Some((up, up.model(model)?))
+    }
+
+    /// The upstream and pool a reservation was made in, even if the model no longer serves.
+    pub fn reserved(
+        &self,
+        provider: Provider,
+        model: Model,
+    ) -> Option<(&Upstream, &ModelUpstream)> {
+        let up = self.upstream(provider)?;
+        Some((up, up.pool(model)?))
+    }
+
+    pub fn rates(&self) -> std::sync::MutexGuard<'_, crate::model::Rates> {
+        self.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn recall(&self) -> std::sync::MutexGuard<'_, Recall> {

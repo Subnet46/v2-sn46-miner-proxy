@@ -1,18 +1,24 @@
 //! `sn46-fake-provider` (dev only): an OpenAI-shaped chat completions server for tests and load
 //! runs. Plain HTTP (h1 and h2c) on `SN46_FAKE_LISTEN` (default `127.0.0.1:18080`). Every answer
-//! streams `tokens` chunks then a usage chunk and `[DONE]`; settings come from the environment:
+//! names the model it was asked for and streams `tokens` chunks then a usage chunk and `[DONE]`; a
+//! thinking model (ADR 0028: one the fake's table row serves with thinking on) first streams
+//! `reasoning` chunks of `reasoning_content`, counted inside `completion_tokens` and reported as
+//! `completion_tokens_details.reasoning_tokens`. `GET /requests` says how many chat requests came.
+//! Settings come from the environment:
 //!
 //! | variable | default | meaning |
 //! |---|---|---|
 //! | `SN46_FAKE_TTFT_MS` | 50 | wait before the first token |
 //! | `SN46_FAKE_TOKEN_MS` | 10 | wait between tokens |
-//! | `SN46_FAKE_TOKENS` | 16 | tokens per answer, never above the request's `max_tokens` |
+//! | `SN46_FAKE_TOKENS` | 16 | answer tokens; reasoning and answer never above `max_tokens` |
+//! | `SN46_FAKE_REASONING` | 4 | reasoning tokens before the answer of a thinking model |
 //! | `SN46_FAKE_BODY_MAX` | 4718592 | larger bodies get 413 |
 //! | `SN46_FAKE_BUSY_PERCENT` | 0 | share answered 429 with `Retry-After: 1` |
 //! | `SN46_FAKE_FAIL_PERCENT` | 0 | share answered 500 |
 //! | `SN46_FAKE_CUT_PERCENT` | 0 | share whose stream stops halfway, without finish or usage |
 //! | `SN46_FAKE_KEY` | any | when set, any other bearer key gets 401 |
-//! | `SN46_FAKE_MODEL` | `deepseek-v4.1-flash-1017` | the model id it answers with |
+//! | `SN46_FAKE_MODEL` | the asked one | the model id it answers with |
+//! | `SN46_FAKE_MISSING` | none | model ids (comma-separated) answered 404 |
 //! | `SN46_FAKE_FINISH` | `length` | last `finish_reason`; `error` for C8, `none` for null |
 //! | `SN46_FAKE_HEADERS_MS` | 0 | wait before the response headers |
 //! | `SN46_FAKE_USAGE_MS` | 0 | wait between the last token and the usage chunk |
@@ -40,12 +46,14 @@ struct Settings {
     ttft_ms: u64,
     token_ms: u64,
     tokens: u32,
+    reasoning: u32,
     body_max: usize,
     busy_percent: u64,
     fail_percent: u64,
     cut_percent: u64,
     key: Option<String>,
-    model: String,
+    model: Option<String>,
+    missing: Vec<String>,
     finish: String,
     headers_ms: u64,
     usage_ms: u64,
@@ -61,19 +69,25 @@ impl Settings {
             ttft_ms: var("SN46_FAKE_TTFT_MS", 50),
             token_ms: var("SN46_FAKE_TOKEN_MS", 10),
             tokens: var("SN46_FAKE_TOKENS", 16),
+            reasoning: var("SN46_FAKE_REASONING", 4),
             body_max: var("SN46_FAKE_BODY_MAX", 4_718_592),
             busy_percent: var("SN46_FAKE_BUSY_PERCENT", 0),
             fail_percent: var("SN46_FAKE_FAIL_PERCENT", 0),
             cut_percent: var("SN46_FAKE_CUT_PERCENT", 0),
             key: std::env::var("SN46_FAKE_KEY").ok(),
-            model: std::env::var("SN46_FAKE_MODEL")
-                .unwrap_or_else(|_| "deepseek-v4.1-flash-1017".to_owned()),
+            model: std::env::var("SN46_FAKE_MODEL").ok(),
+            missing: std::env::var("SN46_FAKE_MISSING")
+                .map(|list| list.split(',').map(str::to_owned).collect())
+                .unwrap_or_default(),
             finish: std::env::var("SN46_FAKE_FINISH").unwrap_or_else(|_| "length".to_owned()),
             headers_ms: var("SN46_FAKE_HEADERS_MS", 0),
             usage_ms: var("SN46_FAKE_USAGE_MS", 0),
         }
     }
 }
+
+/// Chat requests answered so far, whatever the answer: `GET /requests`.
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 /// A shared xorshift: test traffic only.
 static RANDOM: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
@@ -115,6 +129,12 @@ fn plain(status: StatusCode, body: &'static str) -> Response<Body> {
 }
 
 async fn answer(settings: &Settings, request: Request<Incoming>) -> Response<Body> {
+    if request.method() == hyper::Method::GET && request.uri().path() == "/requests" {
+        return Response::new(full(REQUESTS.load(Ordering::Relaxed).to_string()));
+    }
+    if request.method() == hyper::Method::POST {
+        REQUESTS.fetch_add(1, Ordering::Relaxed);
+    }
     if let Some(key) = &settings.key {
         let presented = request.headers().get("authorization").and_then(|v| v.to_str().ok());
         if presented != Some(&format!("Bearer {key}")) {
@@ -139,35 +159,61 @@ async fn answer(settings: &Settings, request: Request<Incoming>) -> Response<Bod
         return plain(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":{"message":"failed"}}"#);
     }
     let asked: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let model = asked.get("model").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+    if settings.missing.contains(&model) {
+        return plain(StatusCode::NOT_FOUND, r#"{"error":{"message":"model not found"}}"#);
+    }
     let limit = asked.get("max_tokens").and_then(serde_json::Value::as_u64).unwrap_or(u64::MAX);
-    let tokens = u64::from(settings.tokens).min(limit).max(1);
+    let reasoning = if thinks(&model) { u64::from(settings.reasoning).min(limit) } else { 0 };
+    let tokens = u64::from(settings.tokens).min(limit - reasoning).max(u64::from(reasoning == 0));
     let cut = roll >= 100u64.saturating_sub(settings.cut_percent);
     let prompt = u64::try_from(body.len() / 4).unwrap_or(u64::MAX).max(1);
     tokio::time::sleep(Duration::from_millis(settings.headers_ms)).await;
-    stream(settings.clone(), tokens, prompt, cut)
+    let model = settings.model.clone().unwrap_or(model);
+    stream(settings.clone(), Answer { model, reasoning, tokens, prompt }, cut)
 }
 
-fn stream(settings: Settings, tokens: u64, prompt: u64, cut: bool) -> Response<Body> {
+/// Whether the fake's table row for the asked model id serves it with thinking on.
+fn thinks(asked: &str) -> bool {
+    let Some(entry) = sn46_providers::entry(sn46_types::ids::Provider::Fake) else { return false };
+    entry.models.iter().any(|row| {
+        row.upstream_model == asked
+            && row.model.mode() == sn46_types::request::ServingMode::ThinkingOn
+    })
+}
+
+/// What one answer holds.
+struct Answer {
+    model: String,
+    reasoning: u64,
+    tokens: u64,
+    prompt: u64,
+}
+
+fn stream(settings: Settings, answer: Answer, cut: bool) -> Response<Body> {
     let (tx, body) = channel();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(settings.ttft_ms)).await;
-        let sent = if cut { tokens / 2 } else { tokens };
+        let Answer { model, reasoning, tokens, prompt } = answer;
+        let all = reasoning + tokens;
+        let sent = if cut { all / 2 } else { all };
         for i in 0..sent {
-            let last = !cut && i + 1 == tokens;
+            let last = !cut && i + 1 == all;
             let finish = if last && settings.finish != "none" {
                 format!("\"{}\"", settings.finish)
             } else {
                 "null".to_owned()
             };
-            let head = format!(
-                "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",",
-                settings.model
-            );
-            let choice = format!(
-                "\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i} \"}},\
+            let delta = if i < reasoning {
+                format!("{{\"reasoning_content\":\"r{i} \"}}")
+            } else {
+                format!("{{\"content\":\"t{i} \"}}")
+            };
+            let chunk = format!(
+                "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\
+                 \"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{delta},\
                  \"finish_reason\":{finish}}}]}}\n\n"
             );
-            let chunk = head + &choice;
             if tx.send(Bytes::from(chunk)).await.is_err() {
                 return;
             }
@@ -177,12 +223,16 @@ fn stream(settings: Settings, tokens: u64, prompt: u64, cut: bool) -> Response<B
             return;
         }
         tokio::time::sleep(Duration::from_millis(settings.usage_ms)).await;
-        let total = prompt + tokens;
+        let total = prompt + all;
+        let details = if reasoning > 0 {
+            format!(",\"completion_tokens_details\":{{\"reasoning_tokens\":{reasoning}}}")
+        } else {
+            String::new()
+        };
         let usage = format!(
-            "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\
+            "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\"model\":\"{model}\",\
              \"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt},\
-             \"completion_tokens\":{tokens},\"total_tokens\":{total}}}}}\n\ndata: [DONE]\n\n",
-            settings.model
+             \"completion_tokens\":{all},\"total_tokens\":{total}{details}}}}}\n\ndata: [DONE]\n\n"
         );
         let _ = tx.send(Bytes::from(usage)).await;
     });

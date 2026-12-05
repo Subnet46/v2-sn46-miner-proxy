@@ -36,6 +36,13 @@ You need a registered SN46 hotkey (a bittensor wallet), a Phala Cloud account wi
    SN46_KEYS_ENGY=...
    SN46_KEYS_REDPILL=...
    ```
+   Each provider's keys serve every model SN46 whitelists at that provider. To serve fewer, name
+   them, comma-separated, as customers do (optional):
+   ```sh
+   SN46_MODELS_ENGY=deepseek-v4.1-flash-1017,kimi-k3.1-pro
+   ```
+   At start the proxy asks each provider once per key and model; a model the provider refuses
+   is left out for that key (logged as a provider error naming the model).
    These are the only variables the enclave accepts (`allowed_envs.txt`). Phala encrypts them
    for the enclave; they are never sent anywhere else.
 2. **Deploy to Phala.**

@@ -251,6 +251,8 @@ async fn snapshot(app: &App, body: Incoming) -> Response<Body> {
     match crate::trust::apply_snapshot(app.holder(), &bytes, *held, now) {
         Ok(applied) => {
             *held = applied.version;
+            // Taken under the version's lock: two snapshots' cards arrive in their order.
+            app.rates().take(&applied.snapshot);
             drop(held);
             if applied.revocations_taken {
                 let version = app.acceptor.revocation_version();

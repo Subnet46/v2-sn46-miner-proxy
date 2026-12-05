@@ -22,17 +22,23 @@ async fn an_answer_streams_a_wrong_key_is_refused_and_a_dead_port_is_unreachable
     let fake = common::fake(&[("SN46_FAKE_KEY", "right-key-1"), ("SN46_FAKE_TOKEN_MS", "1")]);
     let egress = Egress::new().unwrap();
     let body = Bytes::from_static(br#"{"model":"x","max_tokens":3,"stream":true}"#);
-    let ok = egress.send(&fake.url, &key("right-key-1"), body.clone()).await.unwrap();
+    let ok = egress
+        .send(&fake.url, &key("right-key-1"), body.clone(), sn46_proxy::egress::HEADERS_TIMEOUT)
+        .await
+        .unwrap();
     assert_eq!(ok.status(), 200);
     let text = ok.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8_lossy(&text);
     assert_eq!(text.matches("\"content\"").count(), 3, "{text}");
     assert!(text.ends_with("data: [DONE]\n\n"));
-    let refused = egress.send(&fake.url, &key("wrong-key-2"), body.clone()).await.unwrap();
+    let refused = egress
+        .send(&fake.url, &key("wrong-key-2"), body.clone(), sn46_proxy::egress::HEADERS_TIMEOUT)
+        .await
+        .unwrap();
     assert_eq!(refused.status(), 401);
     let dead = format!("http://127.0.0.1:{}/v1/chat/completions", common::free_port());
     assert!(matches!(
-        egress.send(&dead, &key("right-key-1"), body).await,
+        egress.send(&dead, &key("right-key-1"), body, sn46_proxy::egress::HEADERS_TIMEOUT).await,
         Err(EgressError::Unreachable)
     ));
 }

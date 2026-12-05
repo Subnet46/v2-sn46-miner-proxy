@@ -57,6 +57,7 @@ async fn start(config: Config) -> Result<(), String> {
         root,
         acceptor,
         snapshot_version: std::sync::Mutex::new(0),
+        rates: std::sync::Mutex::default(),
         budget: sn46_proxy::budget::Budget::new(sn46_proxy::budget::TOTAL_KIB),
         identity: key.identity,
         hotkey: config.hotkey,
@@ -68,6 +69,8 @@ async fn start(config: Config) -> Result<(), String> {
         config.providers.iter().map(|p| u32::try_from(p.keys.len()).unwrap_or(0)).sum();
     app.log(&ProxyEvent::Started { identity: app.identity, slots });
     tokio::spawn(sn46_proxy::memory::heartbeat(app.clone()));
+    tokio::spawn(sn46_proxy::balance::poll(app.clone()));
+    tokio::spawn(sn46_proxy::probe::probe_all(app.clone()));
     server::run(app, server::listen_addr(&config), key.server)
         .await
         .map_err(|e| format!("listener: {e}"))
