@@ -421,3 +421,27 @@ async fn a_call_still_queued_at_its_bound_is_judged_then() {
     let line = proxy.logged("GroupCapacityChanged").unwrap();
     assert!(line.contains("reason=slow"), "{line}");
 }
+
+#[tokio::test]
+async fn a_busy_refusal_names_the_group_of_the_slot_it_was_sent_to() {
+    let kit = Kit::new(&Seeds::random().unwrap(), now()).unwrap();
+    let fake = common::fake(&[("SN46_FAKE_BUSY_PERCENT", "100")]);
+    let keys = "fake-key-0001,fake-key-0002".to_owned();
+    let vars = [("SN46_KEYS_FAKE", keys), ("SN46_FAKE_URL", fake.url.clone())];
+    let proxy = common::proxy(&hex(&kit.root_public()), &vars);
+    let mut client = ready(&kit, proxy.addr).await;
+    let me = ProxyIdentity(client.peer_spki);
+    // Both keys refused by the provider and closed for its Retry-After: the proxy is busy.
+    for request in [30, 31] {
+        client.attempt(&kit.router_key, &envelope(me, request), BODY).await.unwrap();
+    }
+    // Both groups carry nothing: the fullest would be the last; the router asked for the first.
+    let first = SlotNo::new(group_id(Provider::Fake, KeyId::new(0).unwrap())).unwrap();
+    let to_first = Envelope { slot: first, ..envelope(me, 32) };
+    let answer = client.attempt(&kit.router_key, &to_first, BODY).await.unwrap();
+    let Ok(Refused::Busy { group }) = Refused::from_body(&answer.body) else {
+        panic!("{:?}", String::from_utf8_lossy(&answer.body))
+    };
+    assert_eq!(group.id, first.get(), "the slot's own group, for the router to put on it");
+    assert!(group.in_flight < group.capacity, "closed keys, not a full group");
+}

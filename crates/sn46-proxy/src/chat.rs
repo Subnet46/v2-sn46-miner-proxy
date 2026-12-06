@@ -19,7 +19,7 @@ use sn46_hop::http::{FAULT_MESSAGE_BYTES_MAX, PROVIDER_FAULT_STATUS, ProviderFau
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
 use sn46_types::attest::Envelope;
-use sn46_types::ids::{Model, Provider};
+use sn46_types::ids::{Model, Provider, SlotNo};
 use sn46_types::request::OutputLimit;
 use sn46_wire::rewrite::{Outgoing, RewriteError};
 use tokio::sync::OwnedSemaphorePermit;
@@ -174,7 +174,8 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
         Choice::Key(id) => id,
         Choice::Busy => {
             app.counters.refused();
-            return refusal(Refused::Busy { group: busiest(up.entry.provider, mu, now_ms) });
+            let group = asked(up.entry.provider, mu, attempt.envelope.slot, now_ms);
+            return refusal(Refused::Busy { group });
         }
         Choice::NoLiveKey => {
             app.counters.refused();
@@ -344,10 +345,15 @@ fn remember_failed(app: &App, up: &Upstream, id: KeyId, attempt: &Attempt) {
     app.remember(sn46_recall::entry(&attempt.envelope, served, clock::now_ms()));
 }
 
-/// The fullest group of `mu`, as a `busy` refusal reports it.
-fn busiest(provider: Provider, mu: &ModelUpstream, now_ms: u64) -> GroupNow {
-    let views = mu.pool().groups(now_ms);
-    let view = views.iter().max_by_key(|v| v.in_flight);
+/// The group a `busy` refusal reports: the one the router's slot names (its key's group, merged or
+/// not), whose numbers the router puts on that slot; else the fullest group of `mu`.
+fn asked(provider: Provider, mu: &ModelUpstream, slot: SlotNo, now_ms: u64) -> GroupNow {
+    let pool = mu.pool();
+    let named = crate::upstream::group_of(slot)
+        .filter(|(p, _)| *p == provider)
+        .and_then(|(_, first)| pool.group_view(first, now_ms));
+    let views = pool.groups(now_ms);
+    let view = named.as_ref().or_else(|| views.iter().max_by_key(|v| v.in_flight));
     view.map_or(GroupNow { id: 0, capacity: 0, in_flight: 0 }, |v| GroupNow {
         id: crate::upstream::view_id(provider, v),
         capacity: v.capacity,
