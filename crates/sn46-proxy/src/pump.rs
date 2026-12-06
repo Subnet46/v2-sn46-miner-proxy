@@ -126,7 +126,8 @@ pub async fn pump(
     let mut assembler = (!attempt.envelope.stream).then(Assembler::new);
     let mut marks = Marks::default();
     let first_token_max = with_prefill(FIRST_TOKEN_MAX, mu.model(), &attempt);
-    let hop = Hop { tx: &tx, started: attempt.started, first_token_max };
+    let first = Some(&reservation);
+    let hop = Hop { tx: &tx, started: attempt.started, first_token_max, first };
     let body = response.into_body();
     let (mut end, cut_short) =
         answer(&mut stream, &mut assembler, (body, cut), hop, &mut marks).await;
@@ -140,7 +141,12 @@ pub async fn pump(
     let up_provider = up.entry.provider;
     let token_events = stream.token_events();
     let events = u32::try_from(stream.totals().events).unwrap_or(u32::MAX);
-    reservation.finish(pool_outcome(end, meta.complete));
+    // A whole answer re-judged with the provider's own count of the prompt it had to read.
+    if let Some(Ok(tokens)) = stream.totals().usage {
+        reservation.judge(tokens.prompt().saturating_sub(tokens.cached()));
+    }
+    let slow = reservation.was_slow().then_some(reservation.sent());
+    reservation.finish(pool_outcome(end, meta.complete, slow));
     if end == End::Broken {
         app.log(&ProxyEvent::ProviderCut { slot: group.id, provider: up_provider, events });
     }
@@ -163,14 +169,15 @@ pub async fn pump(
     app.remember(sn46_recall::entry(&attempt.envelope, served, clock::now_ms()));
 }
 
-/// What the key's group learns: a success only for a whole generation; anything else releases
-/// the key and teaches nothing, so cut, errored or abandoned answers never grow a group's
-/// capacity (Codex pass 2).
-pub fn pool_outcome(end: End, complete: bool) -> Outcome {
-    if matches!(end, End::Closed | End::Cut) && complete {
-        Outcome::Success
-    } else {
-        Outcome::Failed
+/// What the key's group learns: a success only for a whole generation with its first token in
+/// time; a whole one whose first token was late (`slow`, the group's generation it was sent at)
+/// is congestion; anything else releases the key and teaches nothing, so cut, errored or abandoned
+/// answers never grow a group's capacity (Codex pass 2).
+pub fn pool_outcome(end: End, complete: bool, slow: Option<u32>) -> Outcome {
+    match (matches!(end, End::Closed | End::Cut) && complete, slow) {
+        (true, None) => Outcome::Success,
+        (true, Some(sent)) => Outcome::Slow { sent },
+        (false, _) => Outcome::Failed,
     }
 }
 
@@ -221,6 +228,8 @@ struct Hop<'a> {
     started: Instant,
     /// [`FIRST_TOKEN_MAX`] plus the prompt's prefill on the router's bound (ADR 0028).
     first_token_max: Duration,
+    /// Told the first token's time, to judge at once whether the provider queued the call.
+    first: Option<&'a Reservation>,
 }
 
 impl Hop<'_> {
@@ -288,12 +297,20 @@ where
         let Some(wait) = read_wait(first_sent, started.elapsed(), hop.first_token_max) else {
             return End::Broken;
         };
+        // Still waiting for the first token: wake when the call turns late, to judge it then, not
+        // only when the queued token finally comes.
+        let late = hop.first.filter(|_| !first_sent).and_then(|r| r.slow_wait(started.elapsed()));
+        let (wait, judging) = match late {
+            Some(late) if late < wait => (late, true),
+            _ => (wait, false),
+        };
         // A router that gives up closes the hop: noticed at once, also while nothing is sent yet
         // (a customer who did not stream gets nothing before the end).
         let Some(frame) = next_frame(&mut body, tx, wait).await else {
             return End::HopLost;
         };
         let frame = match frame {
+            Err(_) if judging => continue,
             Err(_) | Ok(Some(Err(_))) => return End::Broken,
             Ok(None) => return End::Closed,
             Ok(Some(Ok(frame))) => frame,
@@ -315,6 +332,9 @@ where
         if !first_sent && stream.totals().tokens > 0 {
             first_sent = true;
             marks.first_token = Some(started.elapsed());
+            if let Some(reservation) = hop.first {
+                reservation.first_token(started.elapsed());
+            }
             if !hop.send(Bytes::from_static(FIRST)).await {
                 return End::HopLost;
             }
@@ -513,7 +533,8 @@ mod tests {
             provider.send(kimi_chunk(i)).await.unwrap();
         }
         let (tx, mut rx) = mpsc::channel(64);
-        let hop = Hop { tx: &tx, started: Instant::now(), first_token_max: FIRST_TOKEN_MAX };
+        let hop =
+            Hop { tx: &tx, started: Instant::now(), first_token_max: FIRST_TOKEN_MAX, first: None };
         let mut marks = Marks::default();
         let (end, cut) = answer(&mut stream, &mut None, (body, Some(3)), hop, &mut marks).await;
         assert_eq!((end, cut), (End::Closed, true));
@@ -563,10 +584,11 @@ mod tests {
 
     #[test]
     fn only_a_whole_generation_teaches_the_pool_a_success() {
-        assert_eq!(pool_outcome(End::Closed, true), Outcome::Success);
-        assert_eq!(pool_outcome(End::Closed, false), Outcome::Failed);
-        assert_eq!(pool_outcome(End::HopLost, true), Outcome::Failed);
-        assert_eq!(pool_outcome(End::Broken, false), Outcome::Failed);
+        assert_eq!(pool_outcome(End::Closed, true, None), Outcome::Success);
+        assert_eq!(pool_outcome(End::Closed, true, Some(3)), Outcome::Slow { sent: 3 });
+        assert_eq!(pool_outcome(End::Closed, false, None), Outcome::Failed);
+        assert_eq!(pool_outcome(End::HopLost, true, None), Outcome::Failed);
+        assert_eq!(pool_outcome(End::Broken, false, Some(3)), Outcome::Failed);
     }
 
     #[test]

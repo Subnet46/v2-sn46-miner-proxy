@@ -267,8 +267,9 @@ async fn state_lists_each_model_a_group_serves_with_its_own_capacity() {
     assert_eq!(state.groups.len(), 1, "one key, one group");
     assert_eq!(models_of(&state), Model::ALL, "every model of the fake's row");
     let group = &state.groups[0];
-    assert!(group.models.iter().all(|m| m.capacity == 64 && m.in_flight == 0));
-    assert_eq!(group.capacity, 4 * 64, "the group's capacity is its models' total");
+    // Every group starts at its provider's maximum, the fake's the ceiling of 512.
+    assert!(group.models.iter().all(|m| m.capacity == 512 && m.in_flight == 0));
+    assert_eq!(group.capacity, 4 * 512, "the group's capacity is its models' total");
     // The miner names two: only they are served.
     let named = [("SN46_MODELS_FAKE", "kimi-k3.1-pro,deepseek-v4.1-flash-1017".to_owned())];
     let (_kit, _fake, _proxy, mut client) = four_models(&[], &named).await;
@@ -309,4 +310,138 @@ fn model_envelope(to: ProxyIdentity, request: u128, model: Model, body: &[u8]) -
     envelope.body_sha256 = sn46_proxy::devclient::body_hash(body);
     envelope.billing.rate = common::rate_of(model);
     envelope
+}
+
+fn deepseek_capacity(state: &sn46_hop::format::State) -> u32 {
+    let models = &state.groups[0].models;
+    models.iter().find(|m| m.model == Model::DeepSeekV41Flash).map(|m| m.capacity).unwrap()
+}
+
+/// A second router connection, ready to send an attempt.
+async fn second(kit: &Kit, proxy: &common::Proxy) -> Client {
+    let mut other = Client::connect(proxy.addr).await.unwrap();
+    assert_eq!(other.present(&kit.issuer, &kit.router).await.unwrap(), 204);
+    other
+}
+
+/// Sends `envelope`'s attempt on a second connection and reads its whole answer in a task.
+async fn in_background(
+    kit: &Kit,
+    proxy: &common::Proxy,
+    envelope: &Envelope,
+) -> tokio::task::JoinHandle<bytes::Bytes> {
+    let mut other = second(kit, proxy).await;
+    let headers = attempt_headers(&kit.router_key, envelope);
+    tokio::spawn(async move {
+        let path = sn46_hop::http::PATH_CHAT;
+        let (status, body) =
+            other.open(path, &headers, bytes::Bytes::from_static(BODY)).await.unwrap();
+        assert_eq!(status, 200);
+        body.collect().await.unwrap().to_bytes()
+    })
+}
+
+/// A provider 3.3 s to its first token, then 30 tokens 100 ms apart: past the 3 s bound of a
+/// short prompt, while the answer is still streaming at 4 s.
+const QUEUED: [(&str, &str); 3] =
+    [("SN46_FAKE_TTFT_MS", "3300"), ("SN46_FAKE_TOKENS", "30"), ("SN46_FAKE_TOKEN_MS", "100")];
+
+#[tokio::test]
+async fn a_provider_that_queues_a_call_is_cut_at_its_first_token() {
+    let (kit, _fake, proxy, mut client) = setup(&QUEUED).await;
+    let me = ProxyIdentity(client.peer_spki);
+    assert_eq!(deepseek_capacity(&client.state().await.unwrap().unwrap()), 512, "at its maximum");
+    let call = in_background(&kit, &proxy, &envelope(me, 20)).await;
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!(state.groups[0].in_flight, 1, "still streaming");
+    assert_eq!(deepseek_capacity(&state), 1, "three quarters of the one call it carried");
+    call.await.unwrap();
+    let line = proxy.logged("GroupCapacityChanged").unwrap();
+    assert!(line.contains("before=512 capacity=1 in_flight=1 reason=slow"), "{line}");
+}
+
+#[tokio::test]
+async fn a_cached_prompt_slow_to_start_is_cut_when_its_usage_comes() {
+    let (kit, _fake, proxy, mut client) = setup(&QUEUED).await;
+    let me = ProxyIdentity(client.peer_spki);
+    // The router's bound says 100,000 tokens: 13 s to read them is no queue. The provider's usage
+    // then says it read about twenty: 3.3 s was.
+    let long = envelope(me, 21);
+    let long = Envelope { billing: Billing { prompt_bound: 100_000, ..long.billing }, ..long };
+    let call = in_background(&kit, &proxy, &long).await;
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (1, 512), "not yet");
+    let answer = call.await.unwrap();
+    assert!(sn46_proxy::devclient::read_hop(&answer).meta.unwrap().complete);
+    assert_eq!(deepseek_capacity(&client.state().await.unwrap().unwrap()), 1);
+}
+
+#[tokio::test]
+async fn a_router_leaving_a_call_queued_past_its_bound_cuts_the_group() {
+    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_TTFT_MS", "90000")]).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let mut leaving = second(&kit, &proxy).await;
+    let headers = attempt_headers(&kit.router_key, &envelope(me, 22));
+    let (status, body) = leaving
+        .open(sn46_hop::http::PATH_CHAT, &headers, bytes::Bytes::from_static(BODY))
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(3_300)).await;
+    drop(body);
+    drop(leaving);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (0, 1));
+}
+
+#[tokio::test]
+async fn a_provider_slow_to_its_headers_is_judged_at_the_bound() {
+    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_HEADERS_MS", "6000")]).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let call = in_background(&kit, &proxy, &envelope(me, 24)).await;
+    tokio::time::sleep(Duration::from_millis(3_800)).await;
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (1, 1), "cut while waiting");
+    call.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_call_still_queued_at_its_bound_is_judged_then() {
+    // Six seconds to the first token: the group is cut at the 3 s bound, while the call waits.
+    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_TTFT_MS", "6000")]).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let call = in_background(&kit, &proxy, &envelope(me, 23)).await;
+    tokio::time::sleep(Duration::from_millis(3_800)).await;
+    let state = client.state().await.unwrap().unwrap();
+    assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (1, 1), "cut while waiting");
+    call.await.unwrap();
+    let line = proxy.logged("GroupCapacityChanged").unwrap();
+    assert!(line.contains("reason=slow"), "{line}");
+}
+
+#[tokio::test]
+async fn a_busy_refusal_names_the_group_of_the_slot_it_was_sent_to() {
+    let kit = Kit::new(&Seeds::random().unwrap(), now()).unwrap();
+    let fake = common::fake(&[("SN46_FAKE_BUSY_PERCENT", "100")]);
+    let keys = "fake-key-0001,fake-key-0002".to_owned();
+    let vars = [("SN46_KEYS_FAKE", keys), ("SN46_FAKE_URL", fake.url.clone())];
+    let proxy = common::proxy(&hex(&kit.root_public()), &vars);
+    let mut client = ready(&kit, proxy.addr).await;
+    let me = ProxyIdentity(client.peer_spki);
+    // Both keys refused by the provider and closed for its Retry-After: the proxy is busy.
+    for request in [30, 31] {
+        client.attempt(&kit.router_key, &envelope(me, request), BODY).await.unwrap();
+    }
+    // Both groups carry nothing: the fullest would be the last; the router asked for the first.
+    let first = SlotNo::new(group_id(Provider::Fake, KeyId::new(0).unwrap())).unwrap();
+    let to_first = Envelope { slot: first, ..envelope(me, 32) };
+    let answer = client.attempt(&kit.router_key, &to_first, BODY).await.unwrap();
+    let Ok(Refused::Busy { group }) = Refused::from_body(&answer.body) else {
+        panic!("{:?}", String::from_utf8_lossy(&answer.body))
+    };
+    assert_eq!(group.id, first.get(), "the slot's own group, for the router to put on it");
+    assert!(group.in_flight < group.capacity, "closed keys, not a full group");
 }

@@ -50,9 +50,9 @@ impl ModelUpstream {
         keys: usize,
     ) -> Result<Self, UpstreamError> {
         entry.debug_check();
-        let (start, max) = (u32::from(provider.capacity_start), u32::from(provider.capacity_max));
-        let pool =
-            Pool::new(keys, start, max).map_err(|_| UpstreamError::Pool(provider.provider))?;
+        // Every group starts at the provider's maximum: congestion cuts it (sn46-groups).
+        let max = u32::from(provider.capacity_max);
+        let pool = Pool::new(keys, max, max).map_err(|_| UpstreamError::Pool(provider.provider))?;
         let rewrite = Rewrite::new(RewriteConfig {
             upstream_model: entry.upstream_model,
             limit_key: provider.limit_key,
@@ -149,10 +149,17 @@ impl Upstream {
         self.balances.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A key for the next request of `model`, never one whose account is about to run dry.
-    pub fn choose(&self, model: &ModelUpstream, now_ms: u64) -> Choice {
+    /// A key for the next request of `model`, never one whose account is about to run dry, with
+    /// its group's generation read under the same lock (the call's `sent`, sn46-groups).
+    pub fn choose(&self, model: &ModelUpstream, now_ms: u64) -> (Choice, u32) {
         let closed = self.balances().closed(self.keys.len(), now_ms);
-        model.pool().choose_skipping(now_ms, closed | model.left_out())
+        let mut pool = model.pool();
+        let choice = pool.choose_skipping(now_ms, closed | model.left_out());
+        let sent = match choice {
+            Choice::Key(id) => pool.generation(id),
+            Choice::Busy | Choice::NoLiveKey => 0,
+        };
+        (choice, sent)
     }
 }
 
