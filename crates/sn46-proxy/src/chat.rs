@@ -19,7 +19,7 @@ use sn46_hop::http::{FAULT_MESSAGE_BYTES_MAX, PROVIDER_FAULT_STATUS, ProviderFau
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
 use sn46_types::attest::Envelope;
-use sn46_types::ids::{Model, Provider};
+use sn46_types::ids::{Model, Provider, SlotNo};
 use sn46_types::request::OutputLimit;
 use sn46_wire::rewrite::{Outgoing, RewriteError};
 use tokio::sync::OwnedSemaphorePermit;
@@ -169,12 +169,13 @@ fn outgoing(
 async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes) -> Response<Body> {
     let (up, mu) = served;
     let now_ms = clock::now_ms();
-    let choice = up.choose(mu, now_ms);
+    let (choice, sent) = up.choose(mu, now_ms);
     let id = match choice {
         Choice::Key(id) => id,
         Choice::Busy => {
             app.counters.refused();
-            return refusal(Refused::Busy { group: busiest(up.entry.provider, mu, now_ms) });
+            let group = asked(up.entry.provider, mu, attempt.envelope.slot, now_ms);
+            return refusal(Refused::Busy { group });
         }
         Choice::NoLiveKey => {
             app.counters.refused();
@@ -182,13 +183,15 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
         }
     };
     // From here every way out gives the key back, a dropped future included.
-    let reservation = Reservation::new(app.clone(), (up.entry.provider, mu.model()), id, attempt);
+    let mut reservation =
+        Reservation::new(app.clone(), (up.entry.provider, mu.model()), (id, sent), attempt);
     let Some(key) = up.key(id) else {
         reservation.finish(Outcome::Failed);
         return fault(&ProviderFault { status: 0, message: "no key".into() });
     };
     let wait = crate::pump::with_prefill(crate::egress::HEADERS_TIMEOUT, mu.model(), &attempt);
-    match app.egress.send(&up.url, key, body, wait).await {
+    reservation.dispatched();
+    match headers(&reservation, app.egress.send(&up.url, key, body, wait)).await {
         Err(_) => {
             reservation.finish(Outcome::Failed);
             app.counters.provider_error();
@@ -205,6 +208,24 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
             sse(body)
         }
     }
+}
+
+/// The provider's response, judging the call late when it is still waiting for headers at its
+/// bound, so a provider that queues before answering is caught then (Codex gate, 6 Dec).
+async fn headers<F: std::future::Future>(reservation: &Reservation, send: F) -> F::Output {
+    tokio::pin!(send);
+    let started = reservation.started();
+    if let Some(late) = reservation.slow_wait(started.elapsed()) {
+        // A millisecond past the bound, so the call is judged late, not just at it.
+        let at = late.saturating_add(std::time::Duration::from_millis(1));
+        match tokio::time::timeout(at, &mut send).await {
+            Ok(response) => return response,
+            Err(_) => {
+                let _ = reservation.slow_wait(started.elapsed());
+            }
+        }
+    }
+    send.await
 }
 
 /// The provider answered with an error status before any answer byte.
@@ -238,7 +259,7 @@ async fn provider_refused(
         .map_or(0, |v| crate::upstream::view_id(up.entry.provider, &v));
     let provider = up.entry.provider;
     let outcome = match status {
-        429 => Outcome::Refused { retry_after_ms },
+        429 => Outcome::Refused { retry_after_ms, sent: reservation.sent() },
         401..=403 => {
             if status == 402 {
                 // Unpaid: the account behind this key has nothing left (ADR 0027).
@@ -279,13 +300,33 @@ fn scrub((up, mu): Served<'_>, id: KeyId, text: &[u8]) -> String {
 }
 
 /// A call through `id` ended: the model's pool learns from it.
-pub fn done(app: &App, (up, mu): Served<'_>, id: KeyId, outcome: Outcome) {
-    let learned = mu.pool().done(id, outcome, clock::now_ms());
-    if let Some(sn46_groups::Learned::Merged { kept, capacity, .. }) = learned {
-        let group = group_id(up.entry.provider, kept);
-        let keys = u32::try_from(up.keys.len()).unwrap_or(u32::MAX);
-        app.log(&ProxyEvent::GroupLearned { provider: up.entry.provider, group, keys });
-        debug_assert!(capacity >= 1);
+pub fn done(app: &App, served: Served<'_>, id: KeyId, outcome: Outcome) {
+    let learned = served.1.pool().done(id, outcome, clock::now_ms());
+    log_learned(app, served, learned);
+}
+
+/// Logs what a call taught the model's pool.
+pub fn log_learned(app: &App, (up, mu): Served<'_>, learned: Option<sn46_groups::Learned>) {
+    let provider = up.entry.provider;
+    match learned {
+        Some(sn46_groups::Learned::Merged { kept, capacity, .. }) => {
+            let group = group_id(provider, kept);
+            let keys = u32::try_from(up.keys.len()).unwrap_or(u32::MAX);
+            app.log(&ProxyEvent::GroupLearned { provider, group, keys });
+            debug_assert!(capacity >= 1);
+        }
+        Some(sn46_groups::Learned::Capacity { group, before, after, in_flight, why }) => {
+            app.log(&ProxyEvent::GroupCapacityChanged {
+                provider,
+                model: mu.model(),
+                group: group_id(provider, group),
+                before,
+                capacity: after,
+                in_flight,
+                reason: why.as_str(),
+            });
+        }
+        None => {}
     }
 }
 
@@ -304,10 +345,15 @@ fn remember_failed(app: &App, up: &Upstream, id: KeyId, attempt: &Attempt) {
     app.remember(sn46_recall::entry(&attempt.envelope, served, clock::now_ms()));
 }
 
-/// The fullest group of `mu`, as a `busy` refusal reports it.
-fn busiest(provider: Provider, mu: &ModelUpstream, now_ms: u64) -> GroupNow {
-    let views = mu.pool().groups(now_ms);
-    let view = views.iter().max_by_key(|v| v.in_flight);
+/// The group a `busy` refusal reports: the one the router's slot names (its key's group, merged or
+/// not), whose numbers the router puts on that slot; else the fullest group of `mu`.
+fn asked(provider: Provider, mu: &ModelUpstream, slot: SlotNo, now_ms: u64) -> GroupNow {
+    let pool = mu.pool();
+    let named = crate::upstream::group_of(slot)
+        .filter(|(p, _)| *p == provider)
+        .and_then(|(_, first)| pool.group_view(first, now_ms));
+    let views = pool.groups(now_ms);
+    let view = named.as_ref().or_else(|| views.iter().max_by_key(|v| v.in_flight));
     view.map_or(GroupNow { id: 0, capacity: 0, in_flight: 0 }, |v| GroupNow {
         id: crate::upstream::view_id(provider, v),
         capacity: v.capacity,
