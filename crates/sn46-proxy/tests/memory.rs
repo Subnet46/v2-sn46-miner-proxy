@@ -341,10 +341,10 @@ async fn in_background(
     })
 }
 
-/// A provider 3.3 s to its first token, then 30 tokens 100 ms apart: past the 3 s bound of a
-/// short prompt, while the answer is still streaming at 4 s.
+/// A provider 30.3 s to its first token, then 30 tokens 100 ms apart: past the 30 s bound of a
+/// short prompt, while the answer is still streaming at 31 s.
 const QUEUED: [(&str, &str); 3] =
-    [("SN46_FAKE_TTFT_MS", "3300"), ("SN46_FAKE_TOKENS", "30"), ("SN46_FAKE_TOKEN_MS", "100")];
+    [("SN46_FAKE_TTFT_MS", "30300"), ("SN46_FAKE_TOKENS", "30"), ("SN46_FAKE_TOKEN_MS", "100")];
 
 #[tokio::test]
 async fn a_provider_that_queues_a_call_is_cut_at_its_first_token() {
@@ -352,7 +352,7 @@ async fn a_provider_that_queues_a_call_is_cut_at_its_first_token() {
     let me = ProxyIdentity(client.peer_spki);
     assert_eq!(deepseek_capacity(&client.state().await.unwrap().unwrap()), 512, "at its maximum");
     let call = in_background(&kit, &proxy, &envelope(me, 20)).await;
-    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    tokio::time::sleep(Duration::from_millis(31_000)).await;
     let state = client.state().await.unwrap().unwrap();
     assert_eq!(state.groups[0].in_flight, 1, "still streaming");
     assert_eq!(deepseek_capacity(&state), 1, "three quarters of the one call it carried");
@@ -362,15 +362,24 @@ async fn a_provider_that_queues_a_call_is_cut_at_its_first_token() {
 }
 
 #[tokio::test]
+async fn a_provider_twenty_seconds_to_its_first_token_keeps_its_capacity() {
+    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_TTFT_MS", "20000")]).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let answer = in_background(&kit, &proxy, &envelope(me, 25)).await.await.unwrap();
+    assert!(sn46_proxy::devclient::read_hop(&answer).meta.unwrap().complete);
+    assert_eq!(deepseek_capacity(&client.state().await.unwrap().unwrap()), 512, "no cut");
+}
+
+#[tokio::test]
 async fn a_cached_prompt_slow_to_start_is_cut_when_its_usage_comes() {
     let (kit, _fake, proxy, mut client) = setup(&QUEUED).await;
     let me = ProxyIdentity(client.peer_spki);
-    // The router's bound says 100,000 tokens: 13 s to read them is no queue. The provider's usage
-    // then says it read about twenty: 3.3 s was.
+    // The router's bound says 100,000 tokens: 40 s to read them is no queue. The provider's usage
+    // then says it read about twenty: 30.3 s was.
     let long = envelope(me, 21);
     let long = Envelope { billing: Billing { prompt_bound: 100_000, ..long.billing }, ..long };
     let call = in_background(&kit, &proxy, &long).await;
-    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    tokio::time::sleep(Duration::from_millis(31_000)).await;
     let state = client.state().await.unwrap().unwrap();
     assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (1, 512), "not yet");
     let answer = call.await.unwrap();
@@ -389,7 +398,7 @@ async fn a_router_leaving_a_call_queued_past_its_bound_cuts_the_group() {
         .await
         .unwrap();
     assert_eq!(status, 200);
-    tokio::time::sleep(Duration::from_millis(3_300)).await;
+    tokio::time::sleep(Duration::from_millis(30_300)).await;
     drop(body);
     drop(leaving);
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -398,23 +407,12 @@ async fn a_router_leaving_a_call_queued_past_its_bound_cuts_the_group() {
 }
 
 #[tokio::test]
-async fn a_provider_slow_to_its_headers_is_judged_at_the_bound() {
-    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_HEADERS_MS", "6000")]).await;
-    let me = ProxyIdentity(client.peer_spki);
-    let call = in_background(&kit, &proxy, &envelope(me, 24)).await;
-    tokio::time::sleep(Duration::from_millis(3_800)).await;
-    let state = client.state().await.unwrap().unwrap();
-    assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (1, 1), "cut while waiting");
-    call.await.unwrap();
-}
-
-#[tokio::test]
 async fn a_call_still_queued_at_its_bound_is_judged_then() {
-    // Six seconds to the first token: the group is cut at the 3 s bound, while the call waits.
-    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_TTFT_MS", "6000")]).await;
+    // 33 s to the first token: the group is cut at the 30 s bound, while the call waits.
+    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_TTFT_MS", "33000")]).await;
     let me = ProxyIdentity(client.peer_spki);
     let call = in_background(&kit, &proxy, &envelope(me, 23)).await;
-    tokio::time::sleep(Duration::from_millis(3_800)).await;
+    tokio::time::sleep(Duration::from_millis(30_800)).await;
     let state = client.state().await.unwrap().unwrap();
     assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (1, 1), "cut while waiting");
     call.await.unwrap();

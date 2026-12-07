@@ -191,7 +191,7 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
     };
     let wait = crate::pump::with_prefill(crate::egress::HEADERS_TIMEOUT, mu.model(), &attempt);
     reservation.dispatched();
-    match headers(&reservation, app.egress.send(&up.url, key, body, wait)).await {
+    match app.egress.send(&up.url, key, body, wait).await {
         Err(_) => {
             reservation.finish(Outcome::Failed);
             app.counters.provider_error();
@@ -208,24 +208,6 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
             sse(body)
         }
     }
-}
-
-/// The provider's response, judging the call late when it is still waiting for headers at its
-/// bound, so a provider that queues before answering is caught then (Codex gate, 6 Dec).
-async fn headers<F: std::future::Future>(reservation: &Reservation, send: F) -> F::Output {
-    tokio::pin!(send);
-    let started = reservation.started();
-    if let Some(late) = reservation.slow_wait(started.elapsed()) {
-        // A millisecond past the bound, so the call is judged late, not just at it.
-        let at = late.saturating_add(std::time::Duration::from_millis(1));
-        match tokio::time::timeout(at, &mut send).await {
-            Ok(response) => return response,
-            Err(_) => {
-                let _ = reservation.slow_wait(started.elapsed());
-            }
-        }
-    }
-    send.await
 }
 
 /// The provider answered with an error status before any answer byte.
