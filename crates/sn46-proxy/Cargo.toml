@@ -58,7 +58,7 @@ sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "0d
 sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "0d01bcb1fdcb99deb579a1bb4459d53486c98f5f" }
 sn46-providers = { git = "ssh://git@github.com/Subnet46/v2-sn46-providers.git", rev = "4ea66d441a11f4ca0ae2711481a0cf3dfb706749" }
 # Key groups and learned capacity, the completion memory, the rewrite and the cleaner.
-sn46-groups = { git = "ssh://git@github.com/Subnet46/v2-sn46-groups.git", rev = "89d5f40dd1cabacf22cec94c24d06b31886a6514" }
+sn46-groups = { git = "ssh://git@github.com/Subnet46/v2-sn46-groups.git", rev = "f9e75c61ecddcb98f0d073e607107783033469a0" }
 sn46-recall = { git = "ssh://git@github.com/Subnet46/v2-sn46-recall.git", rev = "489d8d1ee70acf098d4af21b8a4deb323da496e4" }
 sn46-wire = { git = "ssh://git@github.com/Subnet46/v2-sn46-wire.git", rev = "4e05341ead02ea5af64d5c2efb77a82531b47b65" }
 # The roots the provider client trusts, compiled in (no system store in the enclave image).
