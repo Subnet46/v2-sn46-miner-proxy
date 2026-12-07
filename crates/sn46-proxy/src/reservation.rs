@@ -25,6 +25,13 @@ use crate::pump::Attempt;
 use crate::upload::Claimed;
 use crate::upstream::{ModelUpstream, Upstream, group_id};
 
+/// Added to the model's first-token bound before a call counts as slow and cuts its group. At
+/// 3 s a cold long prompt on a provider without the conversation cached tripped the cut, so the
+/// keys of providers that queue such prompts shrank to a few calls and never grew back (the
+/// production test of 7 Dec: 4 to 9 per miner, against 20 to 51 before the cut existed).
+/// Concurrency comes first: only a call 30 s late is a queue worth cutting for (ADR 0029).
+pub const SLOW_GRACE: Duration = Duration::from_secs(27);
+
 #[derive(Debug)]
 pub struct Reservation {
     app: Arc<App>,
@@ -69,11 +76,6 @@ impl Reservation {
         self.id
     }
 
-    /// When the attempt arrived.
-    pub const fn started(&self) -> std::time::Instant {
-        self.attempt.started
-    }
-
     /// The group's generation when the key was chosen, for the call's [`Outcome`].
     pub const fn sent(&self) -> u32 {
         self.sent
@@ -115,6 +117,7 @@ impl Reservation {
 
     fn slow_after(&self, prompt_tokens: u64) -> Duration {
         Duration::from_millis(self.model.slow_first_token_ms(prompt_tokens))
+            .saturating_add(SLOW_GRACE)
     }
 
     /// Before the first token (`now` since the attempt started): how long until the call is late
