@@ -1327,7 +1327,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "sn46-groups"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-groups.git?rev=89d5f40dd1cabacf22cec94c24d06b31886a6514#89d5f40dd1cabacf22cec94c24d06b31886a6514"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-groups.git?rev=f9e75c61ecddcb98f0d073e607107783033469a0#f9e75c61ecddcb98f0d073e607107783033469a0"
 dependencies = [
  "thiserror",
 ]

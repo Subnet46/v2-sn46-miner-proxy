@@ -25,11 +25,12 @@ use crate::pump::Attempt;
 use crate::upload::Claimed;
 use crate::upstream::{ModelUpstream, Upstream, group_id};
 
-/// Added to the model's first-token bound before a call counts as slow and cuts its group. At
-/// 3 s a cold long prompt on a provider without the conversation cached tripped the cut, so the
-/// keys of providers that queue such prompts shrank to a few calls and never grew back (the
-/// production test of 7 Dec: 4 to 9 per miner, against 20 to 51 before the cut existed).
-/// Concurrency comes first: only a call 30 s late is a queue worth cutting for (ADR 0029).
+/// Added to the model's first-token bound before a call counts as late; a quarter of a group's
+/// recent calls late cuts it (`sn46_groups::SLOW_CUT_AT`). At 3 s a cold long prompt on a
+/// provider without the conversation cached counted, so the keys of providers that queue such
+/// prompts shrank to a few calls and never grew back (the production test of 7 Dec: 4 to 9 per
+/// miner, against 20 to 51 before the cut existed). Concurrency comes first: only a call 30 s
+/// late is late (ADR 0029).
 pub const SLOW_GRACE: Duration = Duration::from_secs(27);
 
 #[derive(Debug)]
@@ -46,6 +47,8 @@ pub struct Reservation {
     first_token: OnceLock<Duration>,
     /// Whether this call already reported its provider slow.
     slowed: AtomicBool,
+    /// The call's sample number, once counted on time at its first token (`Pool::on_time`).
+    counted: OnceLock<u64>,
     open: bool,
 }
 
@@ -68,6 +71,7 @@ impl Reservation {
             dispatched,
             first_token,
             slowed,
+            counted: OnceLock::new(),
             open: true,
         }
     }
@@ -93,6 +97,10 @@ impl Reservation {
         let bound = self.attempt.envelope.billing.prompt_bound;
         if self.waited(at) > self.slow_after(u64::from(bound)) {
             self.slow();
+        } else if let Some((_, mu)) = self.upstream() {
+            // Counted now, as a late one would be: a long answer still streaming is on time.
+            let sample = mu.pool().on_time(self.id);
+            let _ = self.counted.set(sample);
         }
     }
 
@@ -153,7 +161,13 @@ impl Reservation {
             return;
         }
         let Some((up, mu)) = self.upstream() else { return };
-        let learned = mu.pool().slow(self.id, self.sent, clock::now_ms());
+        let now = clock::now_ms();
+        // Counted on time at its first token: that count becomes the late one.
+        let learned = if let Some(&sample) = self.counted.get() {
+            mu.pool().late_after_all(self.id, sample, self.sent, now)
+        } else {
+            mu.pool().slow(self.id, self.sent, now)
+        };
         crate::chat::log_learned(&self.app, (up, mu), learned);
     }
 
