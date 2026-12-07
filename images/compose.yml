@@ -3,7 +3,7 @@
 # Replace IMAGE_DIGEST with the digest of the published release image.
 services:
   sn46-proxy:
-    image: ghcr.io/subnet46/sn46-proxy@sha256:829a4f97f08e2fcf10ee3bb8ea6730649bf823f00da4499697d6a65255078493
+    image: ghcr.io/subnet46/sn46-proxy@sha256:e515268ad88335d024dddc4573dbb9b715fd54a9228696f3c56ca9dc309eab70
     restart: always
     ports:
       - "8443:8443"
