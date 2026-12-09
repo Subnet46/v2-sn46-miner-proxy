@@ -1335,7 +1335,7 @@ dependencies = [
 [[package]]
 name = "sn46-hop"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=0d01bcb1fdcb99deb579a1bb4459d53486c98f5f#0d01bcb1fdcb99deb579a1bb4459d53486c98f5f"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=05cb76fd53b2e6efb5332ca3b3f64564a222b056#05cb76fd53b2e6efb5332ca3b3f64564a222b056"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1351,7 +1351,7 @@ dependencies = [
 [[package]]
 name = "sn46-log"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=0d01bcb1fdcb99deb579a1bb4459d53486c98f5f#0d01bcb1fdcb99deb579a1bb4459d53486c98f5f"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=05cb76fd53b2e6efb5332ca3b3f64564a222b056#05cb76fd53b2e6efb5332ca3b3f64564a222b056"
 dependencies = [
  "serde",
  "sn46-types",
@@ -1381,7 +1381,7 @@ dependencies = [
 [[package]]
 name = "sn46-providers"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-providers.git?rev=4ea66d441a11f4ca0ae2711481a0cf3dfb706749#4ea66d441a11f4ca0ae2711481a0cf3dfb706749"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-providers.git?rev=9684b8c6af6bd5102e1fad02e14df7ae2e769a50#9684b8c6af6bd5102e1fad02e14df7ae2e769a50"
 dependencies = [
  "serde_json",
  "sn46-types",
@@ -1419,7 +1419,7 @@ dependencies = [
 [[package]]
 name = "sn46-recall"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-recall.git?rev=489d8d1ee70acf098d4af21b8a4deb323da496e4#489d8d1ee70acf098d4af21b8a4deb323da496e4"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-recall.git?rev=552d59cbd056ff44360be8355d45af46654ca20a#552d59cbd056ff44360be8355d45af46654ca20a"
 dependencies = [
  "sn46-hop",
  "sn46-log",
@@ -1430,7 +1430,7 @@ dependencies = [
 [[package]]
 name = "sn46-types"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=0d01bcb1fdcb99deb579a1bb4459d53486c98f5f#0d01bcb1fdcb99deb579a1bb4459d53486c98f5f"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=05cb76fd53b2e6efb5332ca3b3f64564a222b056#05cb76fd53b2e6efb5332ca3b3f64564a222b056"
 dependencies = [
  "blake2",
  "bs58",
@@ -1446,7 +1446,7 @@ dependencies = [
 [[package]]
 name = "sn46-wire"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-wire.git?rev=4e05341ead02ea5af64d5c2efb77a82531b47b65#4e05341ead02ea5af64d5c2efb77a82531b47b65"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-wire.git?rev=6c5976c7982091f5e56041dd07ceefcf255d8345#6c5976c7982091f5e56041dd07ceefcf255d8345"
 dependencies = [
  "memchr",
  "simdutf8",

@@ -53,14 +53,14 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "0d01bcb1fdcb99deb579a1bb4459d53486c98f5f" }
-sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "0d01bcb1fdcb99deb579a1bb4459d53486c98f5f" }
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "0d01bcb1fdcb99deb579a1bb4459d53486c98f5f" }
-sn46-providers = { git = "ssh://git@github.com/Subnet46/v2-sn46-providers.git", rev = "4ea66d441a11f4ca0ae2711481a0cf3dfb706749" }
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "05cb76fd53b2e6efb5332ca3b3f64564a222b056" }
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "05cb76fd53b2e6efb5332ca3b3f64564a222b056" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "05cb76fd53b2e6efb5332ca3b3f64564a222b056" }
+sn46-providers = { git = "ssh://git@github.com/Subnet46/v2-sn46-providers.git", rev = "9684b8c6af6bd5102e1fad02e14df7ae2e769a50" }
 # Key groups and learned capacity, the completion memory, the rewrite and the cleaner.
 sn46-groups = { git = "ssh://git@github.com/Subnet46/v2-sn46-groups.git", rev = "f9e75c61ecddcb98f0d073e607107783033469a0" }
-sn46-recall = { git = "ssh://git@github.com/Subnet46/v2-sn46-recall.git", rev = "489d8d1ee70acf098d4af21b8a4deb323da496e4" }
-sn46-wire = { git = "ssh://git@github.com/Subnet46/v2-sn46-wire.git", rev = "4e05341ead02ea5af64d5c2efb77a82531b47b65" }
+sn46-recall = { git = "ssh://git@github.com/Subnet46/v2-sn46-recall.git", rev = "552d59cbd056ff44360be8355d45af46654ca20a" }
+sn46-wire = { git = "ssh://git@github.com/Subnet46/v2-sn46-wire.git", rev = "6c5976c7982091f5e56041dd07ceefcf255d8345" }
 # The roots the provider client trusts, compiled in (no system store in the enclave image).
 webpki-roots = "1"
 
