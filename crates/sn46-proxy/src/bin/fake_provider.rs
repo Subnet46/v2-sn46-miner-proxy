@@ -9,7 +9,8 @@
 //! | variable | default | meaning |
 //! |---|---|---|
 //! | `SN46_FAKE_TTFT_MS` | 50 | wait before the first token |
-//! | `SN46_FAKE_TOKEN_MS` | 10 | wait between tokens |
+//! | `SN46_FAKE_TOKEN_MS` | 10 | wait between chunks |
+//! | `SN46_FAKE_TOKENS_PER_EVENT` | 1 | tokens packed into one chunk, as some providers send them |
 //! | `SN46_FAKE_TOKENS` | 16 | answer tokens; reasoning and answer never above `max_tokens` |
 //! | `SN46_FAKE_REASONING` | 4 | reasoning tokens before the answer of a thinking model |
 //! | `SN46_FAKE_BODY_MAX` | 4718592 | larger bodies get 413 |
@@ -57,6 +58,7 @@ struct Settings {
     finish: String,
     headers_ms: u64,
     usage_ms: u64,
+    per_event: u64,
 }
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -82,6 +84,7 @@ impl Settings {
             finish: std::env::var("SN46_FAKE_FINISH").unwrap_or_else(|_| "length".to_owned()),
             headers_ms: var("SN46_FAKE_HEADERS_MS", 0),
             usage_ms: var("SN46_FAKE_USAGE_MS", 0),
+            per_event: var("SN46_FAKE_TOKENS_PER_EVENT", 1).max(1),
         }
     }
 }
@@ -197,18 +200,22 @@ fn stream(settings: Settings, answer: Answer, cut: bool) -> Response<Body> {
         let Answer { model, reasoning, tokens, prompt } = answer;
         let all = reasoning + tokens;
         let sent = if cut { all / 2 } else { all };
-        for i in 0..sent {
-            let last = !cut && i + 1 == all;
+        let mut i = 0;
+        while i < sent {
+            // Up to `per_event` tokens of one kind in a chunk: reasoning, then the answer.
+            let kind_end = if i < reasoning { reasoning.min(sent) } else { sent };
+            let end = (i + settings.per_event).min(kind_end);
+            let last = !cut && end == all;
             let finish = if last && settings.finish != "none" {
                 format!("\"{}\"", settings.finish)
             } else {
                 "null".to_owned()
             };
-            let delta = if i < reasoning {
-                format!("{{\"reasoning_content\":\"r{i} \"}}")
-            } else {
-                format!("{{\"content\":\"t{i} \"}}")
-            };
+            let (field, letter) =
+                if i < reasoning { ("reasoning_content", 'r') } else { ("content", 't') };
+            let text: String = (i..end).map(|j| format!("{letter}{j} ")).collect();
+            let delta = format!("{{\"{field}\":\"{text}\"}}");
+            i = end;
             let chunk = format!(
                 "data: {{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\
                  \"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{delta},\
