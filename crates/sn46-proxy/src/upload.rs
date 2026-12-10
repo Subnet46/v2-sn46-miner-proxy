@@ -15,6 +15,8 @@ use sn46_log::events::ProxyEvent;
 use sn46_types::attest::{ENVELOPE_LEN, Envelope};
 use sn46_types::ids::{AttemptNo, RequestId, SlotNo};
 
+use crate::ending::Stage;
+
 /// The deepest error chain walked to find what ended a read (hyper wraps h2's error once).
 pub const CAUSES_MAX: usize = 8;
 
@@ -84,10 +86,10 @@ impl Claimed {
         }
     }
 
-    /// The router cancelled the attempt at `stage` (`budget`, `upload`, `provider` or `answer`).
-    pub fn cancelled(self, stage: &'static str, bytes: u64, elapsed: Duration) -> ProxyEvent {
-        debug_assert!(matches!(stage, "budget" | "upload" | "provider" | "answer"));
+    /// The router cancelled the attempt at `stage`.
+    pub fn cancelled(self, stage: Stage, bytes: u64, elapsed: Duration) -> ProxyEvent {
         let Self { rid, attempt, slot } = self;
+        let stage = stage.as_str();
         ProxyEvent::AttemptCancelled { rid, attempt, slot, stage, bytes, elapsed_ms: ms(elapsed) }
     }
 }
@@ -99,7 +101,7 @@ impl Unread {
         let (bytes, elapsed_ms) = (self.bytes, ms(elapsed));
         match self.stop {
             Stop::Deadline => ProxyEvent::UploadTimedOut { rid, attempt, slot, bytes, elapsed_ms },
-            Stop::Cancelled => ids.cancelled("upload", bytes, elapsed),
+            Stop::Cancelled => ids.cancelled(Stage::Upload, bytes, elapsed),
             stop => {
                 let why = stop.word();
                 ProxyEvent::BodyReadFailed { rid, attempt, slot, bytes, elapsed_ms, why }
@@ -117,7 +119,7 @@ pub struct Watch<'a> {
     app: &'a crate::app::App,
     headers: &'a HeaderMap,
     started: Instant,
-    stage: &'static str,
+    stage: Stage,
     bytes: AtomicU64,
     open: bool,
 }
@@ -125,13 +127,13 @@ pub struct Watch<'a> {
 impl<'a> Watch<'a> {
     /// Watching from arrival, waiting for the budget.
     pub const fn new(app: &'a crate::app::App, headers: &'a HeaderMap, started: Instant) -> Self {
-        Self { app, headers, started, stage: "budget", bytes: AtomicU64::new(0), open: true }
+        Self { app, headers, started, stage: Stage::Budget, bytes: AtomicU64::new(0), open: true }
     }
 
     /// The share was taken: the body is being read.
     pub fn reading(&mut self) {
         debug_assert!(self.open);
-        self.stage = "upload";
+        self.stage = Stage::Upload;
     }
 
     /// Where the read reports its bytes.

@@ -4,15 +4,15 @@
 //! `: sn46-meta v1` last. An answer cut at the customer's limit closes the provider's stream at
 //! once (Codex plan finding 3): reading on would let a provider bill output nobody receives. A send
 //! that fails means the hop is gone: the provider call is dropped, which cancels it, and the
-//! attempt is remembered as `router_gone` with the usage so far.
+//! attempt is remembered as `router_gone` with the usage so far ([`crate::ending`]).
 
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use sn46_groups::{KeyId, Outcome};
-use sn46_hop::format::{CompletionStatus, FIRST, GroupNow, HopUsage, Meta};
+use sn46_groups::KeyId;
+use sn46_hop::format::{FIRST, GroupNow, HopUsage, Meta};
 use sn46_log::events::ProxyEvent;
 use sn46_log::trace::ProxyTimings;
 use sn46_types::attest::Envelope;
@@ -22,9 +22,10 @@ use sn46_wire::document::Assembler;
 use sn46_wire::stream::{ProxyStream, Totals};
 use tokio::sync::mpsc;
 
+use crate::attempt::{Attempt, with_prefill};
 use crate::clock;
-use crate::reservation::Reservation;
-use crate::upload::Claimed;
+use crate::ending::{Ending, Hop as HopEnd};
+use crate::reservation::{Report, Reservation};
 use crate::upstream::{ModelUpstream, group_id};
 
 /// No provider byte for this long: the provider is gone (P0 §2).
@@ -34,28 +35,6 @@ pub const LONGEST: Duration = Duration::from_secs(15 * 60);
 /// No first token by then: the provider has stalled. The router's whole first-token wait (R14);
 /// past it no router still waits, and the group's slot is freed.
 pub const FIRST_TOKEN_MAX: Duration = Duration::from_secs(60);
-
-/// `wait` plus the time `model`'s slowest provider takes to read the attempt's prompt, on the
-/// router's bound (ADR 0028): the provider's headers and first token may wait for it.
-pub fn with_prefill(wait: Duration, model: Model, attempt: &Attempt) -> Duration {
-    let prefill = model.prefill_ms(u64::from(attempt.envelope.billing.prompt_bound));
-    wait.saturating_add(Duration::from_millis(prefill))
-}
-
-/// An accepted attempt and when its steps happened.
-#[derive(Debug, Clone, Copy)]
-pub struct Attempt {
-    pub envelope: Envelope,
-    /// The model asked for (ADR 0028).
-    pub model: Model,
-    pub started: Instant,
-    /// From arrival to the envelope's acceptance.
-    pub verified: Duration,
-    /// The body's length as it arrived, before the rewrite.
-    pub body_bytes: u64,
-    /// The conversation's key, when the router sent one (ADR 0031).
-    pub conversation: Option<u64>,
-}
 
 /// How the provider's stream ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,20 +84,24 @@ fn cleaner(model: Model, envelope: &Envelope) -> Option<Cleaner> {
     Some(cleaner)
 }
 
-/// Streams one provider answer to the hop and remembers how it ended.
+/// Streams one provider answer to the hop, then ends the attempt with how it went.
 pub async fn pump(
-    reservation: Reservation,
+    mut reservation: Reservation,
     attempt: Attempt,
-    provider: (hyper::Response<Incoming>, Duration),
+    (response, headers_at): (hyper::Response<Incoming>, Duration),
     tx: mpsc::Sender<Bytes>,
 ) {
-    let app = reservation.app().clone();
+    reservation.answering();
     let id = reservation.id();
-    let (Some((up, mu)), (response, headers_at)) = (reservation.upstream(), provider) else {
-        return;
-    };
-    let Some(cleaner) = cleaner(mu.model(), &attempt.envelope) else {
-        reservation.finish(Outcome::Failed);
+    let Some((cleaner, (up, mu))) =
+        cleaner(attempt.model, &attempt.envelope).zip(reservation.upstream())
+    else {
+        // The router gets a meta line that says the attempt failed, not a bare close.
+        let group = GroupNow { id: 0, capacity: 0, in_flight: 0 };
+        let failed =
+            meta(&Totals::default(), (End::Broken, false), ProxyTimings::default(), group, None);
+        let _ = send_within(&tx, Bytes::from(meta_line(&failed)), IDLE).await;
+        reservation.end(Ending::Unrelayable, Report::default());
         return;
     };
     let mut stream =
@@ -134,54 +117,45 @@ pub async fn pump(
     let first = Some(&reservation);
     let hop = Hop { tx: &tx, started: attempt.started, first_token_max, first };
     let body = response.into_body();
-    let (mut end, cut_short) =
-        answer(&mut stream, &mut assembler, (body, cut), hop, &mut marks).await;
+    let (end, cut_short) = answer(&mut stream, &mut assembler, (body, cut), hop, &mut marks).await;
     let group = group_now(up.entry.provider, mu, id);
     let timings = timings(&attempt, headers_at, &marks, stream.totals());
     let finish = stream.cleaner().last_finish();
     let meta = meta(stream.totals(), (end, cut_short), timings, group, finish);
-    if end != End::HopLost && !hop.send(Bytes::from(meta_line(&meta))).await {
-        end = End::HopLost;
-    }
-    let up_provider = up.entry.provider;
-    let events = u32::try_from(stream.totals().events).unwrap_or(u32::MAX);
+    let meta_sent = end != End::HopLost && hop.send(Bytes::from(meta_line(&meta))).await;
     // A whole answer re-judged with the provider's own count of the prompt it had to read.
     if let Some(Ok(tokens)) = stream.totals().usage {
         reservation.judge(tokens.prompt().saturating_sub(tokens.cached()));
     }
-    let slow = reservation.was_slow().then_some(reservation.sent());
-    reservation.finish(pool_outcome(end, meta.complete, slow));
     if end == End::Broken {
-        app.log(&ProxyEvent::ProviderCut { slot: group.id, provider: up_provider, events });
+        let events = u32::try_from(stream.totals().events).unwrap_or(u32::MAX);
+        let provider = up.entry.provider;
+        reservation.app().log(&ProxyEvent::ProviderCut { slot: group.id, provider, events });
     }
-    // The router dropped the answer's body: it reset the stream or its connection went. A hop
-    // that stopped reading (a send past its deadline) keeps the body and is not a cancel.
-    if end == End::HopLost && tx.is_closed() {
-        let ids = Claimed::from_envelope(&attempt.envelope);
-        app.log(&ids.cancelled("answer", attempt.body_bytes, attempt.started.elapsed()));
-    }
-    let served = sn46_recall::Served {
-        provider: up_provider,
-        group: group.id,
+    let hop = hop_end(end, meta.complete, meta_sent, tx.is_closed());
+    let report = Report {
         usage: meta.usage,
         own_output: stream.output_tokens(),
         raw_model: meta.raw_model.clone(),
-        status: status(end, &meta),
         timings,
+        group: Some(group.id),
+        detail: None,
     };
-    app.counters.served();
-    app.remember(sn46_recall::entry(&attempt.envelope, served, clock::now_ms()));
+    reservation.end(Ending::Answered { whole: meta.complete, hop }, report);
 }
 
-/// What the key's group learns: a success only for a whole generation with its first token in
-/// time; a whole one whose first token was late (`slow`, the group's generation it was sent at)
-/// is congestion; anything else releases the key and teaches nothing, so cut, errored or abandoned
-/// answers never grow a group's capacity (Codex pass 2).
-pub fn pool_outcome(end: End, complete: bool, slow: Option<u32>) -> Outcome {
-    match (matches!(end, End::Closed | End::Cut) && complete, slow) {
-        (true, None) => Outcome::Success,
-        (true, Some(sent)) => Outcome::Slow { sent },
-        (false, _) => Outcome::Failed,
+/// Where an answer that ended as `end` went. A provider's failure stays the provider's when its
+/// failure meta line could not be sent: the router never had a whole answer to lose, so a
+/// recovering router pays none of it (Codex plan review). A whole answer whose meta line was not
+/// taken is the router's loss (`closed`: it dropped the body; otherwise it stopped reading).
+fn hop_end(end: End, whole: bool, meta_sent: bool, closed: bool) -> HopEnd {
+    let gone = if closed { HopEnd::Closed } else { HopEnd::Stalled };
+    match end {
+        End::HopLost => gone,
+        _ if meta_sent => HopEnd::Delivered,
+        _ if whole => gone,
+        _ if closed => HopEnd::Abandoned,
+        _ => HopEnd::Delivered,
     }
 }
 
@@ -201,17 +175,6 @@ pub fn read_wait(
         first_token_max.checked_sub(waited).filter(|w| !w.is_zero())?
     };
     Some(idle.min(left))
-}
-
-/// How the attempt is remembered: complete only for a whole generation (the shared test, no error
-/// event, not ended by `finish_reason: "error"`); the router gone if the hop went; failed
-/// otherwise.
-fn status(end: End, meta: &Meta) -> CompletionStatus {
-    match end {
-        End::HopLost => CompletionStatus::RouterGone,
-        End::Closed | End::Cut if meta.complete => CompletionStatus::Complete,
-        End::Closed | End::Cut | End::Broken => CompletionStatus::Failed,
-    }
 }
 
 /// The group a key belongs to for the model, as the meta reports it.
@@ -606,12 +569,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_whole_generation_teaches_the_pool_a_success() {
-        assert_eq!(pool_outcome(End::Closed, true, None), Outcome::Success);
-        assert_eq!(pool_outcome(End::Closed, true, Some(3)), Outcome::Slow { sent: 3 });
-        assert_eq!(pool_outcome(End::Closed, false, None), Outcome::Failed);
-        assert_eq!(pool_outcome(End::HopLost, true, None), Outcome::Failed);
-        assert_eq!(pool_outcome(End::Broken, false, Some(3)), Outcome::Failed);
+    fn a_broken_answer_stays_the_provider_s_failure_when_its_meta_line_is_lost() {
+        assert_eq!(hop_end(End::Broken, false, false, true), HopEnd::Abandoned);
+        assert_eq!(hop_end(End::Broken, false, false, false), HopEnd::Delivered);
+        assert_eq!(hop_end(End::Broken, false, true, true), HopEnd::Delivered);
+        assert_eq!(hop_end(End::Closed, false, false, false), HopEnd::Delivered);
+        assert_eq!(hop_end(End::Closed, true, false, true), HopEnd::Closed);
+        assert_eq!(hop_end(End::Cut, true, false, false), HopEnd::Stalled);
+        assert_eq!(hop_end(End::Closed, true, true, false), HopEnd::Delivered);
+        assert_eq!(hop_end(End::HopLost, false, false, true), HopEnd::Closed);
+        assert_eq!(hop_end(End::HopLost, false, false, false), HopEnd::Stalled);
     }
 
     #[test]

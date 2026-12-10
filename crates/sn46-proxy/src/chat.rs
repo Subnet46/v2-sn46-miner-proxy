@@ -3,7 +3,8 @@
 //! `: sn46-first` at the provider's first token, the cleaned `data:` events (or one assembled
 //! document for a customer who did not stream), and `: sn46-meta v1` last. Refusals before any
 //! provider call are typed bodies; a provider that fails before any answer byte gets a
-//! [`ProviderFault`]. Every attempt that reached a provider is remembered (`sn46-recall`); a hop
+//! [`ProviderFault`]. Every attempt holding a key ends through its [`Reservation`]
+//! ([`crate::ending`]): every attempt that reached a provider is remembered (`sn46-recall`); a hop
 //! lost mid-answer cancels the provider call and is remembered as `router_gone` with what came so
 //! far (X13).
 
@@ -13,11 +14,12 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::{HeaderMap, Response, StatusCode};
-use sn46_groups::{Choice, KeyId, Outcome, Wish};
-use sn46_hop::format::{CompletionStatus, EnvelopeWord, GroupNow, Refused};
+use sn46_groups::{Choice, KeyId, Wish};
+use sn46_hop::format::{EnvelopeWord, GroupNow, Refused};
 use sn46_hop::http::{FAULT_MESSAGE_BYTES_MAX, PROVIDER_FAULT_STATUS, ProviderFault};
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
+use sn46_log::trace::ProxyTimings;
 use sn46_types::attest::Envelope;
 use sn46_types::ids::{Model, Provider, SlotNo};
 use sn46_types::request::OutputLimit;
@@ -26,12 +28,14 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::admit::{Presented, admit, refused, why};
 use crate::app::App;
+use crate::attempt::{Attempt, with_prefill};
+use crate::ending::{Ending, Refusal};
 use crate::model::ModelError;
-use crate::pump::{Attempt, pump};
-use crate::reservation::Reservation;
+use crate::pump::pump;
+use crate::reservation::{Report, Reservation};
 use crate::server::{UPLOAD_DEADLINE, json, read_body};
 use crate::upload::{Claimed, Watch, read_attempt};
-use crate::upstream::{ModelUpstream, Upstream, group_id, group_of};
+use crate::upstream::{ModelUpstream, Upstream, group_of};
 use crate::{Body, clock};
 
 /// A provider the miner gave keys for and one model it serves here.
@@ -192,20 +196,19 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
     let mut reservation =
         Reservation::new(app.clone(), (up.entry.provider, mu.model()), (id, sent), attempt);
     let Some(key) = up.key(id) else {
-        reservation.finish(Outcome::Failed);
+        reservation.end(Ending::NotCalled, Report::default());
         return fault(&ProviderFault { status: 0, message: "no key".into() });
     };
-    let wait = crate::pump::with_prefill(crate::egress::HEADERS_TIMEOUT, mu.model(), &attempt);
+    let wait = with_prefill(crate::egress::HEADERS_TIMEOUT, mu.model(), &attempt);
     reservation.dispatched();
     match app.egress.send(&up.url, key, body, wait).await {
-        Err(_) => {
-            reservation.finish(Outcome::Failed);
-            app.counters.provider_error();
-            remember_failed(app, up, id, &attempt);
+        Err(error) => {
+            let timed_out = matches!(error, crate::egress::EgressError::Timeout);
+            reservation.end(Ending::Unreachable { timed_out }, Report::default());
             fault(&ProviderFault { status: 0, message: "the provider could not be reached".into() })
         }
         Ok(response) if response.status() != StatusCode::OK => {
-            provider_refused(app, (served, reservation), &attempt, response).await
+            provider_refused((served, reservation), &attempt, response).await
         }
         Ok(response) => {
             let headers_at = attempt.started.elapsed();
@@ -216,14 +219,13 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
     }
 }
 
-/// The provider answered with an error status before any answer byte.
+/// The provider answered with an error status before any answer byte. The refusal is kept before
+/// its error text is read: a router that goes meanwhile leaves a refusal, not a lost answer.
 async fn provider_refused(
-    app: &App,
-    (served, reservation): (Served<'_>, Reservation),
+    (served, mut reservation): (Served<'_>, Reservation),
     attempt: &Attempt,
     response: hyper::Response<Incoming>,
 ) -> Response<Body> {
-    let (up, mu) = served;
     let id = reservation.id();
     let status = response.status().as_u16();
     let retry_after_ms = response
@@ -232,6 +234,9 @@ async fn provider_refused(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|secs| secs.saturating_mul(1_000));
+    let refusal = Refusal { status, retry_after_ms };
+    reservation.refused(refusal);
+    let headers_micros = u32::try_from(attempt.started.elapsed().as_micros()).unwrap_or(u32::MAX);
     let text = tokio::time::timeout(
         ERROR_BODY_TIMEOUT,
         read_body(response.into_body(), ERROR_BODY_BYTES_MAX),
@@ -241,30 +246,10 @@ async fn provider_refused(
     .flatten()
     .unwrap_or_default();
     let message = scrub(served, id, &text);
-    let group = mu
-        .pool()
-        .group_view(id, clock::now_ms())
-        .map_or(0, |v| crate::upstream::view_id(up.entry.provider, &v));
-    let provider = up.entry.provider;
-    let outcome = match status {
-        429 => Outcome::Refused { retry_after_ms, sent: reservation.sent() },
-        401..=403 => {
-            if status == 402 {
-                // Unpaid: the account behind this key has nothing left (ADR 0027).
-                up.balances().unpaid(id, clock::now_ms());
-            }
-            app.log(&ProxyEvent::KeyRefused { slot: group, provider, status });
-            Outcome::Dead
-        }
-        _ => {
-            let detail = Detail::from_untrusted(&message);
-            app.log(&ProxyEvent::ProviderError { slot: group, provider, status, detail });
-            Outcome::Failed
-        }
-    };
-    reservation.finish(outcome);
-    app.counters.provider_error();
-    remember_failed(app, up, id, attempt);
+    let timings =
+        ProxyTimings { provider_status: status, headers_micros, ..ProxyTimings::default() };
+    let detail = Some(Detail::from_untrusted(&message));
+    reservation.end(Ending::Refused(refusal), Report { timings, detail, ..Report::default() });
     fault(&ProviderFault { status, message })
 }
 
@@ -285,52 +270,6 @@ fn scrub((up, mu): Served<'_>, id: KeyId, text: &[u8]) -> String {
     }
     message.truncate(cut);
     message
-}
-
-/// A call through `id` ended: the model's pool learns from it.
-pub fn done(app: &App, served: Served<'_>, id: KeyId, outcome: Outcome) {
-    let learned = served.1.pool().done(id, outcome, clock::now_ms());
-    log_learned(app, served, learned);
-}
-
-/// Logs what a call taught the model's pool.
-pub fn log_learned(app: &App, (up, mu): Served<'_>, learned: Option<sn46_groups::Learned>) {
-    let provider = up.entry.provider;
-    match learned {
-        Some(sn46_groups::Learned::Merged { kept, capacity, .. }) => {
-            let group = group_id(provider, kept);
-            let keys = u32::try_from(up.keys.len()).unwrap_or(u32::MAX);
-            app.log(&ProxyEvent::GroupLearned { provider, group, keys });
-            debug_assert!(capacity >= 1);
-        }
-        Some(sn46_groups::Learned::Capacity { group, before, after, in_flight, why }) => {
-            app.log(&ProxyEvent::GroupCapacityChanged {
-                provider,
-                model: mu.model(),
-                group: group_id(provider, group),
-                before,
-                capacity: after,
-                in_flight,
-                reason: why.as_str(),
-            });
-        }
-        None => {}
-    }
-}
-
-/// An attempt that reached the provider and failed before any answer byte.
-fn remember_failed(app: &App, up: &Upstream, id: KeyId, attempt: &Attempt) {
-    let group = group_id(up.entry.provider, id);
-    let served = sn46_recall::Served {
-        provider: up.entry.provider,
-        group,
-        usage: None,
-        own_output: 0,
-        raw_model: None,
-        status: CompletionStatus::Failed,
-        timings: sn46_log::trace::ProxyTimings::default(),
-    };
-    app.remember(sn46_recall::entry(&attempt.envelope, served, clock::now_ms()));
 }
 
 /// The group a `busy` refusal reports: the one the router's slot names (its key's group, merged or
@@ -424,28 +363,8 @@ mod tests {
 
     /// A proxy with no providers whose log goes to `lines`.
     fn app(lines: Lines) -> Arc<App> {
-        let (log, _writer) =
-            sn46_log::sink::Logger::start(lines, sn46_log::Level::Info, 64).unwrap();
-        let key = crate::tls::boot_key().unwrap();
-        Arc::new(App {
-            identity: key.identity,
-            hotkey: HOTKEY.parse().unwrap(),
-            boot_id: 1,
-            dstack: crate::dstack::Dstack::new("/nonexistent"),
-            log,
-            root: [1; 32],
-            acceptor: crate::trust::acceptor(key.identity, [1; 32]).unwrap(),
-            snapshot_version: Mutex::new(0),
-            rates: Mutex::default(),
-            budget: crate::budget::Budget::new(crate::budget::TOTAL_KIB),
-            upstreams: Vec::new(),
-            egress: crate::egress::Egress::new().unwrap(),
-            recall: Mutex::new(sn46_recall::Recall::new(16).unwrap()),
-            counters: crate::app::Counters::default(),
-        })
+        crate::app::for_tests(lines, Vec::new())
     }
-
-    const HOTKEY: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
 
     fn envelope_hex() -> String {
         let envelope = Envelope {

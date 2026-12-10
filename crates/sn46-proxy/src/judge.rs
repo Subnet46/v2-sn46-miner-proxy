@@ -112,7 +112,6 @@ impl Judge {
         late.then(|| self.slow(pool, now_ms))?
     }
 
-
     /// Whether the call was judged late.
     pub fn was_slow(&self) -> bool {
         self.slowed.load(Ordering::Relaxed)
