@@ -53,6 +53,8 @@ pub struct Attempt {
     pub verified: Duration,
     /// The body's length as it arrived, before the rewrite.
     pub body_bytes: u64,
+    /// The conversation's key, when the router sent one (ADR 0031).
+    pub conversation: Option<u64>,
 }
 
 /// How the provider's stream ended.
