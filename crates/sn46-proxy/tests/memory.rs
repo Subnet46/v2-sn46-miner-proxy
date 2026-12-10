@@ -238,6 +238,25 @@ async fn a_stream_ended_by_done_without_a_finish_reason_is_complete_and_rated_by
     assert_eq!(page_status(&page, 7), Some(CompletionStatus::Complete));
 }
 
+#[tokio::test]
+async fn a_provider_that_packs_tokens_into_events_is_rated_by_its_tokens_not_its_events() {
+    // 64 tokens, eight to a chunk, chunks 20 ms apart: 56 after the first chunk over 140 ms is
+    // 400 a second; counting chunks read 7 over 140 ms, 50 a second (production, 8 Dec).
+    let vars = [
+        ("SN46_FAKE_TOKENS", "64"),
+        ("SN46_FAKE_TOKENS_PER_EVENT", "8"),
+        ("SN46_FAKE_TOKEN_MS", "20"),
+        ("SN46_FAKE_REASONING", "0"),
+    ];
+    let (kit, _fake, _proxy, mut client) = setup(&vars).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let answer = client.attempt(&kit.router_key, &envelope(me, 8), BODY).await.unwrap();
+    let meta = sn46_proxy::devclient::read_hop(&answer.body).meta.unwrap();
+    let rate = meta.timings.tokens_per_sec;
+    // Scheduling only stretches the span, so the rate can come out lower, never higher.
+    assert!((250..=410).contains(&rate), "rated by its tokens: {rate}");
+}
+
 /// A proxy on the fake provider with `proxy_vars` added, its snapshot carrying a card per model.
 async fn four_models(
     fake_vars: &[(&str, &str)],

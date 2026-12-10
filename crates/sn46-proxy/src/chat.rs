@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::{HeaderMap, Response, StatusCode};
-use sn46_groups::{Choice, KeyId, Outcome};
+use sn46_groups::{Choice, KeyId, Outcome, Wish};
 use sn46_hop::format::{CompletionStatus, EnvelopeWord, GroupNow, Refused};
 use sn46_hop::http::{FAULT_MESSAGE_BYTES_MAX, PROVIDER_FAULT_STATUS, ProviderFault};
 use sn46_log::Detail;
@@ -88,7 +88,10 @@ pub async fn chat(
         }
     }
     let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-    let attempt = Attempt { envelope, model, started, verified, body_bytes };
+    let conversation = headers
+        .get(sn46_hop::http::CONVERSATION_HEADER)
+        .and_then(|value| sn46_hop::http::conversation_of(value.as_bytes()));
+    let attempt = Attempt { envelope, model, started, verified, body_bytes, conversation };
     call(app, served, attempt, Bytes::from(rewritten)).await
 }
 
@@ -169,7 +172,10 @@ fn outgoing(
 async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes) -> Response<Body> {
     let (up, mu) = served;
     let now_ms = clock::now_ms();
-    let (choice, sent) = up.choose(mu, now_ms);
+    // The slot names the group whose cache the router expects; the conversation its key there.
+    let group = group_of(attempt.envelope.slot).filter(|(p, _)| *p == up.entry.provider);
+    let wish = Wish { group: group.map(|(_, first)| first), conversation: attempt.conversation };
+    let (choice, sent) = up.choose(mu, now_ms, wish);
     let id = match choice {
         Choice::Key(id) => id,
         Choice::Busy => {

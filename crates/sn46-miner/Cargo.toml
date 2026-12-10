@@ -25,11 +25,11 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "0d01bcb1fdcb99deb579a1bb4459d53486c98f5f" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "8f6e195d51561e5f33b5486fcdf0bce970874dc6" }
 # autoupdate's log lines (UpdateEvent), as every v2 service logs.
-sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "0d01bcb1fdcb99deb579a1bb4459d53486c98f5f" }
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "8f6e195d51561e5f33b5486fcdf0bce970874dc6" }
 # autoupdate (ADR 0024): the signed snapshot's release records, checked against the root (ed25519).
-sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "0d01bcb1fdcb99deb579a1bb4459d53486c98f5f" }
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "8f6e195d51561e5f33b5486fcdf0bce970874dc6" }
 
 [features]
 # A dev CLI follows dev proxy releases only; a release CLI never takes one (ADR 0024).

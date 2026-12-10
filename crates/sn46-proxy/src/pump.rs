@@ -53,6 +53,8 @@ pub struct Attempt {
     pub verified: Duration,
     /// The body's length as it arrived, before the rewrite.
     pub body_bytes: u64,
+    /// The conversation's key, when the router sent one (ADR 0031).
+    pub conversation: Option<u64>,
 }
 
 /// How the provider's stream ended.
@@ -77,6 +79,9 @@ const DONE: &[u8] = b"data: [DONE]\n\n";
 struct Marks {
     first_token: Option<Duration>,
     last_token: Option<Duration>,
+    /// Our estimate of the tokens in the frame that brought the first: they came at once, before
+    /// any time could be measured.
+    first_tokens: u64,
 }
 
 /// The cleaner for `model`'s answers: our model id, the response allow list of the model's serving
@@ -132,14 +137,13 @@ pub async fn pump(
     let (mut end, cut_short) =
         answer(&mut stream, &mut assembler, (body, cut), hop, &mut marks).await;
     let group = group_now(up.entry.provider, mu, id);
-    let timings = timings(&attempt, headers_at, &marks, stream.token_events());
+    let timings = timings(&attempt, headers_at, &marks, stream.totals());
     let finish = stream.cleaner().last_finish();
     let meta = meta(stream.totals(), (end, cut_short), timings, group, finish);
     if end != End::HopLost && !hop.send(Bytes::from(meta_line(&meta))).await {
         end = End::HopLost;
     }
     let up_provider = up.entry.provider;
-    let token_events = stream.token_events();
     let events = u32::try_from(stream.totals().events).unwrap_or(u32::MAX);
     // A whole answer re-judged with the provider's own count of the prompt it had to read.
     if let Some(Ok(tokens)) = stream.totals().usage {
@@ -160,7 +164,7 @@ pub async fn pump(
         provider: up_provider,
         group: group.id,
         usage: meta.usage,
-        own_output: u64::from(token_events),
+        own_output: stream.output_tokens(),
         raw_model: meta.raw_model.clone(),
         status: status(end, &meta),
         timings,
@@ -320,7 +324,7 @@ where
         }
         let Some(data) = frame.data_ref() else { continue };
         out.clear();
-        let tokens_before = stream.totals().tokens;
+        let (tokens_before, own_before) = (stream.totals().tokens, stream.totals().own_tokens);
         if stream.feed(data, &mut out).is_err() {
             return End::Broken;
         }
@@ -332,6 +336,7 @@ where
         if !first_sent && stream.totals().tokens > 0 {
             first_sent = true;
             marks.first_token = Some(started.elapsed());
+            marks.first_tokens = stream.totals().own_tokens.saturating_sub(own_before);
             if let Some(reservation) = hop.first {
                 reservation.first_token(started.elapsed());
             }
@@ -408,18 +413,36 @@ fn micros(d: Duration) -> u32 {
     u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
 }
 
-fn timings(attempt: &Attempt, headers_at: Duration, marks: &Marks, tokens: u32) -> ProxyTimings {
+/// The timings of an answer. Its rate is output tokens per second after the first frame of
+/// them: the provider's count when it gave one, else our estimate (a provider may pack many tokens
+/// into an event; counting events read such providers several times too slow, production 8 Dec),
+/// less the first frame's share, over the time from the first token to the last.
+fn timings(
+    attempt: &Attempt,
+    headers_at: Duration,
+    marks: &Marks,
+    totals: &Totals,
+) -> ProxyTimings {
     let ttft = marks.first_token.map(|first| first.saturating_sub(attempt.verified));
+    let tokens = match totals.usage {
+        Some(Ok(usage)) => usage.completion(),
+        _ => totals.own_tokens,
+    };
+    let first = u128::from(tokens)
+        .saturating_mul(u128::from(marks.first_tokens))
+        .checked_div(u128::from(totals.own_tokens))
+        .map_or(1, |share| u64::try_from(share).unwrap_or(u64::MAX));
+    let after_first = tokens.saturating_sub(first.max(1));
     let rate = match (marks.first_token, marks.last_token) {
-        (Some(first), Some(last)) if last > first && tokens > 1 => {
+        (Some(first), Some(last)) if last > first && after_first > 0 => {
             let span_ms =
                 u64::try_from(last.saturating_sub(first).as_millis()).unwrap_or(u64::MAX).max(1);
-            let after_first = u64::from(tokens.saturating_sub(1));
             u32::try_from(after_first.saturating_mul(1_000).checked_div(span_ms).unwrap_or(0))
                 .unwrap_or(u32::MAX)
         }
         _ => 0,
     };
+    debug_assert!(marks.first_tokens <= totals.own_tokens, "the first frame is part of the whole");
     ProxyTimings {
         verified_micros: micros(attempt.verified),
         connected_micros: 0,
