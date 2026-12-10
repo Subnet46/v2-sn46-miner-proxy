@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use sn46_groups::runway::Balances;
-use sn46_groups::{Choice, GroupView, KEYS_MAX, KeyId, Pool};
+use sn46_groups::{Choice, GroupView, KEYS_MAX, KeyId, Pool, Wish};
 use sn46_providers::{Entry, ModelEntry};
 use sn46_types::ids::{Model, Provider, SlotNo};
 use sn46_wire::rewrite::{Rewrite, RewriteConfig};
@@ -150,11 +150,12 @@ impl Upstream {
     }
 
     /// A key for the next request of `model`, never one whose account is about to run dry, with
-    /// its group's generation read under the same lock (the call's `sent`, sn46-groups).
-    pub fn choose(&self, model: &ModelUpstream, now_ms: u64) -> (Choice, u32) {
+    /// its group's generation read under the same lock (the call's `sent`, sn46-groups). A key of
+    /// the group the router wished for when one can take it (ADR 0031).
+    pub fn choose(&self, model: &ModelUpstream, now_ms: u64, wish: Wish) -> (Choice, u32) {
         let closed = self.balances().closed(self.keys.len(), now_ms);
         let mut pool = model.pool();
-        let choice = pool.choose_skipping(now_ms, closed | model.left_out());
+        let choice = pool.choose_for(now_ms, closed | model.left_out(), wish);
         let sent = match choice {
             Choice::Key(id) => pool.generation(id),
             Choice::Busy | Choice::NoLiveKey => 0,
