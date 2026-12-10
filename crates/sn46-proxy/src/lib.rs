@@ -21,6 +21,7 @@ pub mod config;
 pub mod devclient;
 pub mod dstack;
 pub mod egress;
+pub mod judge;
 pub mod memory;
 pub mod model;
 pub mod probe;

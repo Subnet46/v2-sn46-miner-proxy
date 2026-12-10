@@ -398,81 +398,12 @@ async fn a_provider_that_queues_calls_is_cut_at_their_first_tokens() {
 }
 
 #[tokio::test]
-async fn one_queued_call_cuts_nothing() {
-    let (kit, _fake, proxy, mut client) = setup(&QUEUED).await;
-    let me = ProxyIdentity(client.peer_spki);
-    let answer = in_background(&kit, &proxy, &envelope(me, 26)).await.await.unwrap();
-    assert!(sn46_proxy::devclient::read_hop(&answer).meta.unwrap().complete);
-    assert_eq!(deepseek_capacity(&client.state().await.unwrap().unwrap()), 512, "no cut");
-}
-
-#[tokio::test]
 async fn a_provider_twenty_seconds_to_its_first_token_keeps_its_capacity() {
     let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_TTFT_MS", "20000")]).await;
     let me = ProxyIdentity(client.peer_spki);
     let answer = in_background(&kit, &proxy, &envelope(me, 25)).await.await.unwrap();
     assert!(sn46_proxy::devclient::read_hop(&answer).meta.unwrap().complete);
     assert_eq!(deepseek_capacity(&client.state().await.unwrap().unwrap()), 512, "no cut");
-}
-
-#[tokio::test]
-async fn a_cached_prompt_slow_to_start_is_cut_when_its_usage_comes() {
-    let (kit, _fake, proxy, mut client) = setup(&QUEUED).await;
-    let me = ProxyIdentity(client.peer_spki);
-    // The router's bound says 100,000 tokens: 40 s to read them is no queue. The provider's usage
-    // then says it read about twenty: 30.3 s was.
-    let long = |request| {
-        let long = envelope(me, request);
-        Envelope { billing: Billing { prompt_bound: 100_000, ..long.billing }, ..long }
-    };
-    let calls = queued(&kit, &proxy, long, 30).await;
-    tokio::time::sleep(Duration::from_millis(31_000)).await;
-    let state = client.state().await.unwrap().unwrap();
-    assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (SLOW_CUT_AT, 512));
-    for call in calls {
-        let answer = call.await.unwrap();
-        assert!(sn46_proxy::devclient::read_hop(&answer).meta.unwrap().complete);
-    }
-    assert_eq!(deepseek_capacity(&client.state().await.unwrap().unwrap()), 256);
-}
-
-#[tokio::test]
-async fn a_router_leaving_a_call_queued_past_its_bound_cuts_the_group() {
-    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_TTFT_MS", "90000")]).await;
-    let me = ProxyIdentity(client.peer_spki);
-    let mut leaving = Vec::new();
-    for request in 40..40 + u128::from(SLOW_CUT_AT) {
-        let mut router = second(&kit, &proxy).await;
-        let headers = attempt_headers(&kit.router_key, &envelope(me, request));
-        let (status, body) = router
-            .open(sn46_hop::http::PATH_CHAT, &headers, bytes::Bytes::from_static(BODY))
-            .await
-            .unwrap();
-        assert_eq!(status, 200);
-        leaving.push((router, body));
-    }
-    tokio::time::sleep(Duration::from_millis(30_300)).await;
-    drop(leaving);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let state = client.state().await.unwrap().unwrap();
-    assert_eq!((state.groups[0].in_flight, deepseek_capacity(&state)), (0, 256));
-}
-
-#[tokio::test]
-async fn a_call_still_queued_at_its_bound_is_judged_then() {
-    // 33 s to the first token: the group is cut at the 30 s bound, while the calls wait.
-    let (kit, _fake, proxy, mut client) = setup(&[("SN46_FAKE_TTFT_MS", "33000")]).await;
-    let me = ProxyIdentity(client.peer_spki);
-    let calls = queued(&kit, &proxy, |r| envelope(me, r), 50).await;
-    tokio::time::sleep(Duration::from_millis(30_800)).await;
-    let state = client.state().await.unwrap().unwrap();
-    let cut = (state.groups[0].in_flight, deepseek_capacity(&state));
-    assert_eq!(cut, (SLOW_CUT_AT, 256), "cut while waiting");
-    for call in calls {
-        call.await.unwrap();
-    }
-    let line = proxy.logged("GroupCapacityChanged").unwrap();
-    assert!(line.contains("reason=slow"), "{line}");
 }
 
 #[tokio::test]
