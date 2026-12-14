@@ -16,7 +16,7 @@ use hyper::body::Incoming;
 use hyper::{HeaderMap, Response, StatusCode};
 use sn46_groups::{Choice, KeyId, Wish};
 use sn46_hop::format::{EnvelopeWord, GroupNow};
-use sn46_hop::head::Head;
+use sn46_hop::head::{Head, ProxyWhy};
 use sn46_hop::limits::UPLOAD_MAX;
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
@@ -98,8 +98,8 @@ pub async fn chat(
         Ok(routed) => routed,
         Err(response) => return *response,
     };
-    let Ok(outgoing) = outgoing(&envelope, model) else {
-        return head(&Head::provider(400, "invalid output limit"));
+    let Some(outgoing) = outgoing(&envelope, model) else {
+        return head(&refused(sn46_hop::accept::Refusal::Malformed));
     };
     let (up, mu) = served;
     let mut rewritten = Vec::new();
@@ -109,7 +109,7 @@ pub async fn chat(
             app.counters.refused();
             return head(&Head::TooLarge { limit: u64::from(up.entry.body_bytes_max) });
         }
-        Err(_) => return head(&Head::provider(400, "unreadable request")),
+        Err(_) => return head(&Head::ProxyFault { why: ProxyWhy::RequestUnreadable }),
     }
     let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
     let conversation = headers
@@ -132,7 +132,8 @@ fn route<'a>(
     let model = match crate::model::model_of(rated, body) {
         Ok(model) => model,
         Err(ModelError::Unreadable) => {
-            return Err(Box::new(head(&Head::provider(400, "unreadable request"))));
+            let unreadable = Head::ProxyFault { why: ProxyWhy::RequestUnreadable };
+            return Err(Box::new(head(&unreadable)));
         }
         Err(error) => {
             app.counters.refused();
@@ -181,13 +182,12 @@ async fn arrive(
 }
 
 /// What the provider is asked for: the model's serving mode (ADR 0028), the envelope's limit,
-/// always streamed.
-fn outgoing(
-    envelope: &Envelope,
-    model: Model,
-) -> Result<Outgoing, sn46_types::request::RequestError> {
-    let limit = OutputLimit::new(envelope.limit_tokens, false)?;
-    Ok(Outgoing { mode: model.mode(), limit, stream: true })
+/// always streamed. `None` cannot happen: an envelope whose limit no request may have does not
+/// read as an envelope, and admission refused it as malformed. The caller answers the same.
+fn outgoing(envelope: &Envelope, model: Model) -> Option<Outgoing> {
+    let limit = OutputLimit::new(envelope.limit_tokens, false).ok();
+    debug_assert!(limit.is_some(), "admission takes no envelope with such a limit");
+    Some(Outgoing { mode: model.mode(), limit: limit?, stream: true })
 }
 
 /// Chooses a key and calls the provider; streams its answer back, or says why not.
@@ -371,8 +371,8 @@ mod tests {
         crate::app::for_tests(lines, Vec::new())
     }
 
-    fn envelope_hex() -> String {
-        let envelope = Envelope {
+    fn envelope() -> Envelope {
+        Envelope {
             destination: sn46_types::ids::ProxyIdentity([5; 32]),
             route: Route::ChatCompletions,
             request: RequestId::from_random(0x77),
@@ -391,8 +391,19 @@ mod tests {
                 router: RouterInstance::new(1),
                 prompt_bound: 40,
             },
-        };
-        sn46_hop::http::hex(&envelope.to_bytes())
+        }
+    }
+
+    /// What `outgoing` relies on: such a limit never reaches it, admission refuses the envelope
+    /// as malformed (the router's to own, never the customer's parameter).
+    #[test]
+    fn an_output_limit_no_request_may_have_does_not_read_as_an_envelope() {
+        let mut bytes = envelope().to_bytes();
+        assert!(Envelope::from_bytes(&bytes).is_ok());
+        for limit in [0, OutputLimit::MAX + 1] {
+            bytes[8..12].copy_from_slice(&limit.to_be_bytes());
+            assert!(Envelope::from_bytes(&bytes).is_err(), "{limit}");
+        }
     }
 
     /// The proxy's attempt route behind an in-process HTTP/2 connection; a router side that sends
@@ -416,7 +427,7 @@ mod tests {
         tokio::spawn(connection);
         let mut sender = sender.ready().await.unwrap();
         let request = Request::post("http://proxy/v1/chat/completions")
-            .header(sn46_hop::http::ENVELOPE_HEADER, envelope_hex())
+            .header(sn46_hop::http::ENVELOPE_HEADER, sn46_hop::http::hex(&envelope().to_bytes()))
             .body(())
             .unwrap();
         let (response, mut stream) = sender.send_request(request, false).unwrap();

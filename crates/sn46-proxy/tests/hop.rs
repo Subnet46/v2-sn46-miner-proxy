@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use sn46_groups::KeyId;
 use sn46_hop::format::{CompletionStatus, EnvelopeWord};
-use sn46_hop::head::Head;
+use sn46_hop::head::{Head, ProxyWhy};
 use sn46_hop::http::{ATTEST_DOMAIN, hex, report_data};
 use sn46_hop::kit::{House, KIT_ROUTER, Kit, Seeds, sample_os};
 use sn46_proxy::devclient::{Answer, Client, read_hop};
@@ -237,6 +237,34 @@ async fn too_large_no_key_and_provider_faults_are_typed() {
         Head::from_response(no_key.status, &no_key.body),
         Ok(Head::NoKey { provider: Provider::DeepInfra })
     );
+}
+
+/// A body the router signed and the proxy cannot read as a chat request was answered as a
+/// provider's 400, which the router gave the customer as an invalid parameter.
+#[tokio::test]
+async fn a_proxys_own_refusal_is_never_the_customers_parameter() {
+    let stack = stack(&[], kit_at(now()));
+    let mut client = ready(&stack).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let key = &stack.kit.router_key;
+    let unreadable = Ok(Head::ProxyFault { why: ProxyWhy::RequestUnreadable });
+    // The boot probes run beside the listener: once per model (one key), then nothing more.
+    let probes = sn46_providers::entry(Provider::Fake).unwrap().models.len() as u64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while common::requests(&stack._fake) < probes {
+        assert!(std::time::Instant::now() < deadline, "the boot probes did not all ask");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = common::requests(&stack._fake);
+    assert_eq!(before, probes, "only the probes have asked");
+    let not_an_object: &[u8] = b"[]";
+    let two_choices: &[u8] = br#"{"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","n":2}"#;
+    for (request, body) in [(50, not_an_object), (51, two_choices)] {
+        let answer = client.attempt(key, &envelope(me, request, true, body), body).await.unwrap();
+        assert_eq!(answer.status, 500, "{:?}", answer.body);
+        assert_eq!(Head::from_response(answer.status, &answer.body), unreadable);
+    }
+    assert_eq!(common::requests(&stack._fake), before, "no provider was called");
 }
 
 #[tokio::test]
