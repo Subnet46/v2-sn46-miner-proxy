@@ -371,7 +371,7 @@ mod tests {
         let app = app();
         let mut reservation = reserve(&app, 3);
         reservation.answering();
-        reservation.end(Ending::Unrelayable, Report::default());
+        reservation.end(Ending::Unrelayable { cancelled: false }, Report::default());
         assert_eq!(remembered(&app), [CompletionStatus::Failed]);
         assert_eq!(in_flight(&app), 0);
     }

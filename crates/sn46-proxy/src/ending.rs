@@ -106,8 +106,9 @@ pub enum Ending {
     /// The provider answered; `whole` is a whole generation (the shared test, a clean close, not
     /// ended by `finish_reason: "error"`, or cut whole at the customer's limit).
     Answered { whole: bool, hop: Hop },
-    /// The provider answered and the proxy could not relay it.
-    Unrelayable,
+    /// The provider answered and the proxy could not relay it; `cancelled` when the router then
+    /// dropped the answer before the line that said so.
+    Unrelayable { cancelled: bool },
     /// The attempt's task was dropped at `stage` (the router reset its stream, or the proxy is
     /// stopping), after the provider's refusal if one had come.
     Dropped { stage: Stage, refused: Option<Refusal> },
@@ -166,7 +167,10 @@ pub const fn closing(ending: Ending, sent: u32, slow: bool) -> Closing {
             };
             (outcome, Some(remembered), count, cancelled)
         }
-        Ending::Unrelayable => (Outcome::Failed, Some(Failed), None, None),
+        Ending::Unrelayable { cancelled } => {
+            let cancelled = if cancelled { Some(Stage::Answer) } else { None };
+            (Outcome::Failed, Some(Failed), None, cancelled)
+        }
         Ending::Dropped { stage, refused: Some(refusal) } => {
             (refusal.outcome(sent), Some(Failed), Some(Count::ProviderError), Some(stage))
         }
@@ -200,7 +204,7 @@ mod tests {
     fn every_ending_has_one_outcome_one_memory_entry_and_one_count() {
         let busy = Outcome::Refused { retry_after_ms: Some(2_000), sent: SENT };
         let table: [(Ending, bool, Outcome, Option<CompletionStatus>, Option<Count>, Option<Stage>);
-            17] = [
+            18] = [
             (Ending::NotCalled, false, Outcome::Failed, None, None, None),
             (
                 Ending::Unreachable { timed_out: true },
@@ -298,7 +302,22 @@ mod tests {
                 Some(Count::ProviderError),
                 Some(Stage::Answer),
             ),
-            (Ending::Unrelayable, false, Outcome::Failed, Some(Failed), None, None),
+            (
+                Ending::Unrelayable { cancelled: false },
+                false,
+                Outcome::Failed,
+                Some(Failed),
+                None,
+                None,
+            ),
+            (
+                Ending::Unrelayable { cancelled: true },
+                false,
+                Outcome::Failed,
+                Some(Failed),
+                None,
+                Some(Stage::Answer),
+            ),
             (
                 Ending::Dropped { stage: Stage::Provider, refused: None },
                 true,

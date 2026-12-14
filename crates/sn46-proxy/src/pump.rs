@@ -95,7 +95,7 @@ pub async fn pump(
     else {
         // The router gets a meta line that says the attempt failed, not a bare close.
         let _ = send_within(&tx, HopWriter::new().failed(), IDLE).await;
-        reservation.end(Ending::Unrelayable, Report::default());
+        reservation.end(Ending::Unrelayable { cancelled: false }, Report::default());
         return;
     };
     let mut stream =
@@ -111,18 +111,18 @@ pub async fn pump(
     let first = Some(&reservation);
     let mut hop = Hop::new(&tx, attempt.started, first_token_max, first);
     let body = response.into_body();
-    let (end, cut_short) =
-        answer(&mut stream, &mut assembler, (body, cut), &mut hop, &mut marks).await;
+    let ended = answer(&mut stream, &mut assembler, (body, cut), &mut hop, &mut marks).await;
+    let end = ended.end;
     let group = group_now(up.entry.provider, mu, id);
     let timings = timings(&attempt, headers_at, &marks, stream.totals());
     let finish = stream.cleaner().last_finish();
-    let meta = meta(stream.totals(), (end, cut_short), timings, group, finish);
-    let meta_sent = end != End::HopLost && hop.meta(&meta).await;
+    let meta = meta(stream.totals(), (end, ended.cut_short), timings, group, finish);
+    let meta_sent = !ended.unsent && end != End::HopLost && hop.meta(&meta).await;
     // A whole answer re-judged with the provider's own count of the prompt it had to read.
     if let Some(Ok(tokens)) = stream.totals().usage {
         reservation.judge(tokens.prompt().saturating_sub(tokens.cached()));
     }
-    if end == End::Broken {
+    if ended.provider_cut() {
         let events = u32::try_from(stream.totals().events).unwrap_or(u32::MAX);
         let provider = up.entry.provider;
         reservation.app().log(&ProxyEvent::ProviderCut { slot: group.id, provider, events });
@@ -136,13 +136,14 @@ pub async fn pump(
         group: Some(group.id),
         detail: None,
     };
-    reservation.end(Ending::Answered { whole: meta.complete, hop }, report);
+    reservation.end(ended.ending(meta.complete, hop), report);
 }
 
 /// Where an answer that ended as `end` went. A provider's failure stays the provider's when its
 /// failure meta line could not be sent: the router never had a whole answer to lose, so a
 /// recovering router pays none of it (Codex plan review). A whole answer whose meta line was not
-/// taken is the router's loss (`closed`: it dropped the body; otherwise it stopped reading).
+/// taken is the router's loss (`closed`: it dropped the body; otherwise it stopped reading). So
+/// is an answer still coming when the hop went (`HopLost`): how it would have ended is not known.
 fn hop_end(end: End, whole: bool, meta_sent: bool, closed: bool) -> HopEnd {
     let gone = if closed { HopEnd::Closed } else { HopEnd::Stalled };
     match end {
@@ -249,37 +250,84 @@ pub async fn send_within(tx: &mpsc::Sender<Bytes>, bytes: Bytes, limit: Duration
     matches!(tokio::time::timeout(limit, tx.send(bytes)).await, Ok(Ok(())))
 }
 
+/// How an answer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ended {
+    /// For the provider. `HopLost` only when the hop went while the answer was still coming.
+    end: End,
+    /// We cut it at the customer's limit.
+    cut_short: bool,
+    /// The answer had ended, and the hop went before the last of it was passed on. What the
+    /// provider did is known all the same: an answer that had failed is not the router's loss
+    /// (Codex pass 2).
+    unsent: bool,
+    /// The provider's answer was whole, and its document does not fit a hop event: the proxy's
+    /// failure to relay it, not the provider's (Codex pass 3). Sent as an answer that is not
+    /// whole. One that was not whole stays the provider's failure (Codex pass 4).
+    unrelayable: bool,
+}
+
+impl Ended {
+    /// How the attempt ends, given whether the answer was whole and where the hop went. An
+    /// unrelayable answer whose failure line the router dropped is still its cancel.
+    const fn ending(self, whole: bool, hop: HopEnd) -> Ending {
+        if self.unrelayable {
+            let cancelled = matches!(hop, HopEnd::Closed | HopEnd::Abandoned);
+            Ending::Unrelayable { cancelled }
+        } else {
+            Ending::Answered { whole, hop }
+        }
+    }
+
+    /// Whether the provider cut the answer: a break that was ours is not logged as theirs.
+    fn provider_cut(self) -> bool {
+        self.end == End::Broken && !self.unrelayable
+    }
+}
+
 /// Relays the answer to its end and finishes it: the provider's close, or our cut, after which
-/// the provider's stream is closed and the end marker is ours. Also says whether it was cut.
+/// the provider's stream is closed and the end marker is ours.
 async fn answer<B>(
     stream: &mut ProxyStream,
     assembler: &mut Option<Assembler>,
     (body, cut): (B, Option<u32>),
     hop: &mut Hop<'_>,
     marks: &mut Marks,
-) -> (End, bool)
+) -> Ended
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
 {
     // `relay` owns the body: it is dropped, closing the provider's stream, when relay returns.
     let end = relay(stream, assembler, (body, cut), hop, marks).await;
     let cut_short = end == End::Cut;
+    let (mut sent, mut unrelayable) = (true, false);
     let mut end = match end {
-        End::Cut if assembler.is_none() => {
-            if hop.done().await {
-                End::Closed
-            } else {
-                End::HopLost
-            }
+        End::Cut => {
+            sent = assembler.is_some() || hop.done().await;
+            End::Closed
         }
-        End::Cut => End::Closed,
-        End::Closed => finish(stream, assembler.as_mut(), hop).await,
+        End::Closed => match finish(stream, assembler.as_mut(), hop).await {
+            End::HopLost => {
+                sent = false;
+                End::Closed
+            }
+            end => end,
+        },
         End::Broken | End::HopLost => end,
     };
-    if end == End::Closed && assembler.is_some() {
-        end = send_document(assembler.as_ref(), hop).await;
+    if end == End::Closed && sent && assembler.is_some() {
+        let finish = stream.cleaner().last_finish();
+        match send_document(assembler.as_ref(), hop).await {
+            Ok(taken) => sent = taken,
+            // No hop event holds it: a whole generation cannot be relayed, reported as not whole.
+            // One that was not whole is the provider's, and its meta line says so.
+            Err(DocumentTooLarge) if whole(stream.totals(), cut_short, finish.as_deref()) => {
+                (end, unrelayable) = (End::Broken, true);
+            }
+            Err(DocumentTooLarge) => {}
+        }
     }
-    (end, cut_short)
+    Ended { end, cut_short, unsent: !sent, unrelayable }
 }
 
 /// Relays provider frames until the provider closes, breaks, stalls, the hop goes, or the answer
@@ -401,17 +449,15 @@ async fn finish(
     forward(&out, assembler, hop).await.unwrap_or(End::Closed)
 }
 
-/// The one `data:` event of a customer who did not stream (C9). A document no hop event holds
-/// is an answer that cannot be relayed: reported as not whole.
-async fn send_document(assembler: Option<&Assembler>, hop: &mut Hop<'_>) -> End {
-    let Some(assembler) = assembler else { return End::Closed };
+/// The one `data:` event of a customer who did not stream (C9); whether the hop took it.
+async fn send_document(
+    assembler: Option<&Assembler>,
+    hop: &mut Hop<'_>,
+) -> Result<bool, DocumentTooLarge> {
+    let Some(assembler) = assembler else { return Ok(true) };
     let mut document = Vec::new();
     assembler.finish(&mut document);
-    match hop.document(&document).await {
-        Ok(true) => End::Closed,
-        Ok(false) => End::HopLost,
-        Err(DocumentTooLarge) => End::Broken,
-    }
+    hop.document(&document).await
 }
 
 fn micros(d: Duration) -> u32 {
@@ -475,8 +521,8 @@ fn meta(
     // (Codex, 5 Dec).
     let errored = totals.errors > 0 || finish.as_deref() == Some("error");
     let cut_whole = cut_short && !errored;
+    let complete = end == End::Closed && whole(totals, cut_short, finish.as_deref());
     let finish = if cut_whole { Some("length".to_owned()) } else { finish };
-    let ended = totals.complete() || cut_whole;
     let usage = match totals.usage {
         Some(Ok(tokens)) if !cut_short => Some(hop_usage(&tokens)),
         _ => None,
@@ -484,13 +530,19 @@ fn meta(
     Meta {
         usage,
         raw_model: totals.raw_model.map(|m| m.as_str().to_owned()).filter(|m| model_id_ok(m)),
-        // The shared test (a finish reason or [DONE], no error event), a clean close, and not a
-        // generation the provider itself ended with "error" (C8).
-        complete: ended && end == End::Closed && finish.as_deref() != Some("error"),
+        complete,
         finish,
         timings,
         group,
     }
+}
+
+/// Whether an answer that closed cleanly is a whole generation: the shared test (a finish reason or
+/// [DONE], no error event), or cut at the customer's limit before any error, and not ended by the
+/// provider with "error" (C8).
+fn whole(totals: &Totals, cut_short: bool, finish: Option<&str>) -> bool {
+    let errored = totals.errors > 0 || finish == Some("error");
+    !errored && (totals.complete() || cut_short)
 }
 
 /// The provider's usage as the hop carries it, reasoning included (Codex plan finding 7): the
@@ -549,9 +601,10 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
         let mut hop = Hop::new(&tx, Instant::now(), FIRST_TOKEN_MAX, None);
         let mut marks = Marks::default();
-        let (end, cut) =
-            answer(&mut stream, &mut None, (body, Some(3)), &mut hop, &mut marks).await;
-        assert_eq!((end, cut), (End::Closed, true));
+        let ended = answer(&mut stream, &mut None, (body, Some(3)), &mut hop, &mut marks).await;
+        let cut = Ended { end: End::Closed, cut_short: true, unsent: false, unrelayable: false };
+        assert_eq!(ended, cut);
+        let (end, cut) = (ended.end, ended.cut_short);
         assert!(provider.is_closed(), "the provider's stream is closed, not read on");
         drop(tx);
         let mut sent = Vec::new();
@@ -607,11 +660,21 @@ mod tests {
     /// writer: for request 1, streamed or as a document, cut at `cut` tokens or not, with the
     /// timings and the group sn46-hop's captured streams were reported with.
     async fn pumped(
-        (model, returned): (Model, &'static str),
+        model: (Model, &'static str),
         provider: Vec<Bytes>,
         document: bool,
         cut: Option<u32>,
     ) -> Vec<u8> {
+        pumped_ended(model, provider, document, cut).await.0
+    }
+
+    /// As [`pumped`], with how the answer ended.
+    async fn pumped_ended(
+        (model, returned): (Model, &'static str),
+        provider: Vec<Bytes>,
+        document: bool,
+        cut: Option<u32>,
+    ) -> (Vec<u8>, Ended) {
         let cleaner = cleaner(model, RequestId::from_random(1)).unwrap();
         let mut stream = ProxyStream::new(cleaner, returned, sn46_hop::sse::EVENT_BYTES_MAX);
         if let Some(limit) = cut {
@@ -639,13 +702,14 @@ mod tests {
         };
         let group = GroupNow { id: 259, capacity: 20, in_flight: 4 };
         let finish = stream.cleaner().last_finish();
-        assert!(hop.meta(&meta(stream.totals(), ended, timings, group, finish)).await);
+        let how = (ended.end, ended.cut_short);
+        assert!(hop.meta(&meta(stream.totals(), how, timings, group, finish)).await);
         drop(tx);
         let mut sent = Vec::new();
         while let Some(bytes) = rx.recv().await {
             sent.extend_from_slice(&bytes);
         }
-        sent
+        (sent, ended)
     }
 
     /// The wire does not change (Part H): what the pump sends for a provider's answer is, byte
@@ -684,9 +748,72 @@ mod tests {
         assert_eq!(&HopWriter::new().failed()[..], captured!("failed"), "an unrelayable answer");
     }
 
+    /// A provider's body that takes the hop's reading side with it when it ends: the router
+    /// leaves just as the answer is over, with its document still to send.
+    struct LeavingAtTheEnd<B>(B, Option<mpsc::Receiver<Bytes>>);
+
+    impl<B: hyper::body::Body<Data = Bytes> + Unpin> hyper::body::Body for LeavingAtTheEnd<B> {
+        type Data = Bytes;
+        type Error = B::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, B::Error>>> {
+            let frame = std::pin::Pin::new(&mut self.0).poll_frame(cx);
+            if matches!(frame, std::task::Poll::Ready(None)) {
+                self.1 = None;
+            }
+            frame
+        }
+    }
+
+    /// How a document answer ends for the memory when the router leaves before its document is
+    /// sent: the meta the proxy would have sent, and where the answer went.
+    async fn left_before_the_document(provider: Vec<Bytes>) -> (Meta, HopEnd) {
+        let cleaner = cleaner(Model::DeepSeekV41Flash, RequestId::from_random(1)).unwrap();
+        let returned = "deepseek-ai/DeepSeek-V4.1-Flash";
+        let mut stream = ProxyStream::new(cleaner, returned, sn46_hop::sse::EVENT_BYTES_MAX);
+        let (chunks, body) = crate::channel::channel();
+        for chunk in provider {
+            chunks.send(chunk).await.unwrap();
+        }
+        drop(chunks);
+        let (tx, rx) = mpsc::channel(64);
+        let body = LeavingAtTheEnd(body, Some(rx));
+        let mut hop = Hop::new(&tx, Instant::now(), FIRST_TOKEN_MAX, None);
+        let mut assembler = Some(Assembler::new());
+        let mut marks = Marks::default();
+        let ended = answer(&mut stream, &mut assembler, (body, None), &mut hop, &mut marks).await;
+        let left = Ended { end: End::Closed, cut_short: false, unsent: true, unrelayable: false };
+        assert_eq!(ended, left);
+        let group = GroupNow { id: 259, capacity: 20, in_flight: 4 };
+        let finish = stream.cleaner().last_finish();
+        let ended = (ended.end, ended.cut_short);
+        let meta = meta(stream.totals(), ended, ProxyTimings::default(), group, finish);
+        let hop = hop_end(End::Closed, meta.complete, false, tx.is_closed());
+        (meta, hop)
+    }
+
+    /// It read as the router's loss, which a recovering router pays for (Codex pass 2).
+    #[tokio::test]
+    async fn an_answer_that_had_failed_stays_failed_when_its_document_cannot_be_sent() {
+        use crate::ending::{Ending, closing};
+        let (meta, hop) = left_before_the_document(deepseek_answer(false)).await;
+        assert!(!meta.complete && hop == HopEnd::Abandoned, "{meta:?} {hop:?}");
+        let kept = closing(Ending::Answered { whole: meta.complete, hop }, 0, false);
+        assert_eq!(kept.remembered, Some(sn46_hop::format::CompletionStatus::Failed));
+        // A whole one is the router's loss, with the usage a recovering router pays by.
+        let (meta, hop) = left_before_the_document(deepseek_answer(true)).await;
+        assert!(meta.complete && meta.usage.is_some() && hop == HopEnd::Closed, "{meta:?}");
+        let kept = closing(Ending::Answered { whole: meta.complete, hop }, 0, false);
+        assert_eq!(kept.remembered, Some(sn46_hop::format::CompletionStatus::RouterGone));
+    }
+
     /// What the router reads of a document answer whose text is `text`, JSON-escaped as a
-    /// provider writes it: how many documents, the bytes of the last, and whether it is whole.
-    async fn document_of(text: &str) -> (usize, usize, Option<bool>) {
+    /// provider writes it: how many documents, the bytes of the last, and whether it is whole;
+    /// and whether the proxy could relay it.
+    async fn document_of(text: &str) -> ((usize, usize, Option<bool>), bool) {
         let mut answer = deepseek_answer(true);
         let pieces = text.as_bytes().chunks(2 * 1024 * 1024).map(|piece| {
             let piece = str::from_utf8(piece).unwrap();
@@ -696,7 +823,7 @@ mod tests {
         });
         answer.splice(1..=3, pieces);
         let deepseek = (Model::DeepSeekV41Flash, "deepseek-ai/DeepSeek-V4.1-Flash");
-        let sent = pumped(deepseek, answer, true, None).await;
+        let (sent, ended) = pumped_ended(deepseek, answer, true, None).await;
         let (mut documents, mut bytes, mut whole) = (0, 0, None);
         let read = sn46_hop::stream::HopReader::new().feed(&sent, |item| match item {
             sn46_hop::stream::HopItem::Data { data, .. } => {
@@ -706,7 +833,7 @@ mod tests {
             sn46_hop::stream::HopItem::First => {}
         });
         assert!(read.is_ok(), "the router reads what was sent: {read:?}");
-        (documents, bytes, whole)
+        ((documents, bytes, whole), !ended.unrelayable)
     }
 
     /// The text of an answer may be as large as a hop event, and its document is larger: the
@@ -715,14 +842,77 @@ mod tests {
     #[tokio::test]
     async fn a_document_is_sent_up_to_the_hop_event_limit_and_ends_not_whole_beyond_it() {
         let most = sn46_hop::sse::EVENT_BYTES_MAX - 8;
-        let (_, small, _) = document_of("aa").await;
+        let ((_, small, _), _) = document_of("aa").await;
         // Two-byte pieces, split evenly over the provider's events: plain, then all escapes.
         for piece in ["aa", r"\n"] {
             let fits = piece.repeat((most - (small - 2)) / 2);
-            assert_eq!(document_of(&fits).await, (1, most - (most - small) % 2, Some(true)));
+            let sent = (1, most - (most - small) % 2, Some(true));
+            assert_eq!(document_of(&fits).await, (sent, true));
             let over = piece.repeat(fits.len() / 2 + 1);
-            assert_eq!(document_of(&over).await, (0, 0, Some(false)), "{piece}");
+            assert_eq!(document_of(&over).await, ((0, 0, Some(false)), false), "{piece}");
         }
+    }
+
+    /// Codex pass 3: a whole answer whose document no hop event holds was the provider's cut,
+    /// counted as its error. The provider did nothing wrong: the attempt is unrelayable, and the
+    /// router still reads an answer that is not whole.
+    #[tokio::test]
+    async fn a_document_too_large_to_relay_is_the_proxys_failure_not_the_providers() {
+        use crate::ending::closing;
+        let over = "a".repeat(sn46_hop::sse::EVENT_BYTES_MAX);
+        let mut answer = deepseek_answer(true);
+        let pieces = over.as_bytes().chunks(2 * 1024 * 1024).map(|piece| {
+            let piece = str::from_utf8(piece).unwrap();
+            deepseek_chunk(&format!(
+                r#""choices":[{{"index":0,"delta":{{"content":"{piece}"}},"finish_reason":null}}]"#
+            ))
+        });
+        answer.splice(1..=3, pieces);
+        let deepseek = (Model::DeepSeekV41Flash, "deepseek-ai/DeepSeek-V4.1-Flash");
+        let (_, ended) = pumped_ended(deepseek, answer, true, None).await;
+        assert!(ended.unrelayable && ended.end == End::Broken, "{ended:?}");
+        assert!(!ended.provider_cut(), "no ProviderCut is logged");
+        let ending = ended.ending(false, HopEnd::Delivered);
+        assert_eq!(ending, Ending::Unrelayable { cancelled: false });
+        let kept = closing(ending, 0, false);
+        assert_eq!(kept.count, None, "not the provider's error");
+        assert_eq!(kept.remembered, Some(sn46_hop::format::CompletionStatus::Failed));
+        // Codex pass 4: the router dropped the answer before its failure line; still its cancel.
+        let kept = closing(ended.ending(false, HopEnd::Abandoned), 0, false);
+        assert_eq!(kept.cancelled, Some(crate::ending::Stage::Answer), "{kept:?}");
+        assert_eq!(
+            (kept.count, kept.remembered),
+            (None, Some(sn46_hop::format::CompletionStatus::Failed))
+        );
+    }
+
+    /// Codex pass 4: an answer the provider closed before it was whole, whose document no hop
+    /// event holds, stays the provider's failure: counted as its error, the router told it is not
+    /// whole.
+    #[tokio::test]
+    async fn an_oversized_answer_that_was_not_whole_stays_the_providers_failure() {
+        use crate::ending::closing;
+        let over = "a".repeat(sn46_hop::sse::EVENT_BYTES_MAX);
+        let mut answer = deepseek_answer(false);
+        let pieces = over.as_bytes().chunks(2 * 1024 * 1024).map(|piece| {
+            let piece = str::from_utf8(piece).unwrap();
+            deepseek_chunk(&format!(
+                r#""choices":[{{"index":0,"delta":{{"content":"{piece}"}},"finish_reason":null}}]"#
+            ))
+        });
+        answer.splice(1..=3, pieces);
+        let deepseek = (Model::DeepSeekV41Flash, "deepseek-ai/DeepSeek-V4.1-Flash");
+        let (sent, ended) = pumped_ended(deepseek, answer, true, None).await;
+        assert!(!ended.unrelayable && ended.end == End::Closed, "{ended:?}");
+        let kept = closing(ended.ending(false, HopEnd::Delivered), 0, false);
+        assert_eq!(kept.count, Some(crate::ending::Count::ProviderError), "{kept:?}");
+        let mut whole = None;
+        let read = sn46_hop::stream::HopReader::new().feed(&sent, |item| {
+            if let sn46_hop::stream::HopItem::Meta { meta, .. } = item {
+                whole = Some(meta.complete);
+            }
+        });
+        assert!(read.is_ok() && whole == Some(false), "{read:?} {whole:?}");
     }
 
     #[test]
