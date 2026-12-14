@@ -12,11 +12,11 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use sn46_groups::KeyId;
-use sn46_hop::format::{FIRST, GroupNow, HopUsage, Meta};
+use sn46_hop::format::{GroupNow, HopUsage, Meta, model_id_ok};
+use sn46_hop::stream::{DocumentTooLarge, HopWriter};
 use sn46_log::events::ProxyEvent;
 use sn46_log::trace::ProxyTimings;
-use sn46_types::attest::Envelope;
-use sn46_types::ids::{Model, Provider};
+use sn46_types::ids::{Model, Provider, RequestId};
 use sn46_wire::clean::{CleanConfig, Cleaner};
 use sn46_wire::document::Assembler;
 use sn46_wire::stream::{ProxyStream, Totals};
@@ -50,9 +50,6 @@ pub enum End {
     Cut,
 }
 
-/// The end marker of a streamed answer, ours after a cut.
-const DONE: &[u8] = b"data: [DONE]\n\n";
-
 /// What the pump measured.
 #[derive(Debug, Clone, Copy, Default)]
 struct Marks {
@@ -77,9 +74,9 @@ pub fn model_cleaner(model: Model) -> Option<Cleaner> {
 }
 
 /// The cleaner for one answer, with a completion id made from the request id.
-fn cleaner(model: Model, envelope: &Envelope) -> Option<Cleaner> {
+fn cleaner(model: Model, request: RequestId) -> Option<Cleaner> {
     let mut cleaner = model_cleaner(model)?;
-    let id = format!("chatcmpl-{}", sn46_hop::http::hex(&envelope.request.to_bytes()));
+    let id = format!("chatcmpl-{}", sn46_hop::http::hex(&request.to_bytes()));
     cleaner.set_completion_id(&id).ok()?;
     Some(cleaner)
 }
@@ -94,13 +91,10 @@ pub async fn pump(
     reservation.answering();
     let id = reservation.id();
     let Some((cleaner, (up, mu))) =
-        cleaner(attempt.model, &attempt.envelope).zip(reservation.upstream())
+        cleaner(attempt.model, attempt.envelope.request).zip(reservation.upstream())
     else {
         // The router gets a meta line that says the attempt failed, not a bare close.
-        let group = GroupNow { id: 0, capacity: 0, in_flight: 0 };
-        let failed =
-            meta(&Totals::default(), (End::Broken, false), ProxyTimings::default(), group, None);
-        let _ = send_within(&tx, Bytes::from(meta_line(&failed)), IDLE).await;
+        let _ = send_within(&tx, HopWriter::new().failed(), IDLE).await;
         reservation.end(Ending::Unrelayable, Report::default());
         return;
     };
@@ -115,14 +109,15 @@ pub async fn pump(
     let mut marks = Marks::default();
     let first_token_max = with_prefill(FIRST_TOKEN_MAX, mu.model(), &attempt);
     let first = Some(&reservation);
-    let hop = Hop { tx: &tx, started: attempt.started, first_token_max, first };
+    let mut hop = Hop::new(&tx, attempt.started, first_token_max, first);
     let body = response.into_body();
-    let (end, cut_short) = answer(&mut stream, &mut assembler, (body, cut), hop, &mut marks).await;
+    let (end, cut_short) =
+        answer(&mut stream, &mut assembler, (body, cut), &mut hop, &mut marks).await;
     let group = group_now(up.entry.provider, mu, id);
     let timings = timings(&attempt, headers_at, &marks, stream.totals());
     let finish = stream.cleaner().last_finish();
     let meta = meta(stream.totals(), (end, cut_short), timings, group, finish);
-    let meta_sent = end != End::HopLost && hop.send(Bytes::from(meta_line(&meta))).await;
+    let meta_sent = end != End::HopLost && hop.meta(&meta).await;
     // A whole answer re-judged with the provider's own count of the prompt it had to read.
     if let Some(Ok(tokens)) = stream.totals().usage {
         reservation.judge(tokens.prompt().saturating_sub(tokens.cached()));
@@ -187,11 +182,13 @@ fn group_now(provider: Provider, mu: &ModelUpstream, id: KeyId) -> GroupNow {
     })
 }
 
-/// The hop's sending side and when the attempt started: every send is bounded by the attempt's
-/// deadlines, so a router that keeps its connection open but stops reading cannot hold the key.
-#[derive(Debug, Clone, Copy)]
+/// The hop's sending side and when the attempt started: what is sent is framed by the hop's
+/// writer, and every send is bounded by the attempt's deadlines, so a router that keeps its
+/// connection open but stops reading cannot hold the key. Each send says whether it was queued.
+#[derive(Debug)]
 struct Hop<'a> {
     tx: &'a mpsc::Sender<Bytes>,
+    writer: HopWriter,
     started: Instant,
     /// [`FIRST_TOKEN_MAX`] plus the prompt's prefill on the router's bound (ADR 0028).
     first_token_max: Duration,
@@ -199,11 +196,51 @@ struct Hop<'a> {
     first: Option<&'a Reservation>,
 }
 
-impl Hop<'_> {
+impl<'a> Hop<'a> {
+    const fn new(
+        tx: &'a mpsc::Sender<Bytes>,
+        started: Instant,
+        first_token_max: Duration,
+        first: Option<&'a Reservation>,
+    ) -> Self {
+        Self { tx, writer: HopWriter::new(), started, first_token_max, first }
+    }
+
     /// Whether `bytes` were queued before [`IDLE`] and the stream's [`LONGEST`] ran out.
     async fn send(&self, bytes: Bytes) -> bool {
         let left = LONGEST.saturating_sub(self.started.elapsed());
         send_within(self.tx, bytes, IDLE.min(left)).await
+    }
+
+    /// The mark before the event that carries the first token.
+    async fn first(&mut self) -> bool {
+        let mark = self.writer.first();
+        self.send(mark).await
+    }
+
+    /// Cleaned events, as they are.
+    async fn data(&mut self, events: &[u8]) -> bool {
+        let events = self.writer.data(events);
+        self.send(events).await
+    }
+
+    /// The one event of a customer who did not stream (C9), if it fits one.
+    async fn document(&mut self, document: &[u8]) -> Result<bool, DocumentTooLarge> {
+        let event = self.writer.document(document)?;
+        Ok(self.send(event).await)
+    }
+
+    /// Our own end marker, after a cut.
+    async fn done(&mut self) -> bool {
+        let marker = self.writer.done();
+        self.send(marker).await
+    }
+
+    /// The meta line, the stream's last word; one without the provider's model id if that id
+    /// cannot be carried.
+    async fn meta(&mut self, meta: &Meta) -> bool {
+        let line = self.writer.meta(meta);
+        self.send(line).await
     }
 }
 
@@ -218,7 +255,7 @@ async fn answer<B>(
     stream: &mut ProxyStream,
     assembler: &mut Option<Assembler>,
     (body, cut): (B, Option<u32>),
-    hop: Hop<'_>,
+    hop: &mut Hop<'_>,
     marks: &mut Marks,
 ) -> (End, bool)
 where
@@ -229,7 +266,7 @@ where
     let cut_short = end == End::Cut;
     let mut end = match end {
         End::Cut if assembler.is_none() => {
-            if hop.send(Bytes::from_static(DONE)).await {
+            if hop.done().await {
                 End::Closed
             } else {
                 End::HopLost
@@ -251,7 +288,7 @@ async fn relay<B>(
     stream: &mut ProxyStream,
     assembler: &mut Option<Assembler>,
     (mut body, cut): (B, Option<u32>),
-    hop: Hop<'_>,
+    hop: &mut Hop<'_>,
     marks: &mut Marks,
 ) -> End
 where
@@ -303,7 +340,7 @@ where
             if let Some(reservation) = hop.first {
                 reservation.first_token(started.elapsed());
             }
-            if !hop.send(Bytes::from_static(FIRST)).await {
+            if !hop.first().await {
                 return End::HopLost;
             }
         }
@@ -341,18 +378,22 @@ where
 }
 
 /// Hands cleaned bytes on: to the hop, or into the document being assembled.
-async fn forward(out: &[u8], assembler: Option<&mut Assembler>, hop: Hop<'_>) -> Option<End> {
+async fn forward(out: &[u8], assembler: Option<&mut Assembler>, hop: &mut Hop<'_>) -> Option<End> {
     if out.is_empty() {
         return None;
     }
     match assembler {
         Some(assembler) => assembler.stream(out).err().map(|_| End::Broken),
-        None => (!hop.send(Bytes::copy_from_slice(out)).await).then_some(End::HopLost),
+        None => (!hop.data(out).await).then_some(End::HopLost),
     }
 }
 
 /// The provider closed cleanly: an unterminated last event is completed and handed on.
-async fn finish(stream: &mut ProxyStream, assembler: Option<&mut Assembler>, hop: Hop<'_>) -> End {
+async fn finish(
+    stream: &mut ProxyStream,
+    assembler: Option<&mut Assembler>,
+    hop: &mut Hop<'_>,
+) -> End {
     let mut out = Vec::new();
     if stream.finish(&mut out).is_err() {
         return End::Broken;
@@ -360,16 +401,17 @@ async fn finish(stream: &mut ProxyStream, assembler: Option<&mut Assembler>, hop
     forward(&out, assembler, hop).await.unwrap_or(End::Closed)
 }
 
-/// The one `data:` event of a customer who did not stream (C9).
-async fn send_document(assembler: Option<&Assembler>, hop: Hop<'_>) -> End {
+/// The one `data:` event of a customer who did not stream (C9). A document no hop event holds
+/// is an answer that cannot be relayed: reported as not whole.
+async fn send_document(assembler: Option<&Assembler>, hop: &mut Hop<'_>) -> End {
     let Some(assembler) = assembler else { return End::Closed };
     let mut document = Vec::new();
     assembler.finish(&mut document);
-    let mut event = Vec::with_capacity(document.len().saturating_add(8));
-    event.extend_from_slice(b"data: ");
-    event.extend_from_slice(&document);
-    event.extend_from_slice(b"\n\n");
-    if hop.send(Bytes::from(event)).await { End::Closed } else { End::HopLost }
+    match hop.document(&document).await {
+        Ok(true) => End::Closed,
+        Ok(false) => End::HopLost,
+        Err(DocumentTooLarge) => End::Broken,
+    }
 }
 
 fn micros(d: Duration) -> u32 {
@@ -463,20 +505,6 @@ fn hop_usage(tokens: &sn46_types::units::Tokens) -> HopUsage {
     }
 }
 
-/// A provider's model id the hop can carry: bounded, and only the characters model ids use (the
-/// same rule `sn46-meta` and the completion pages check).
-fn model_id_ok(model: &str) -> bool {
-    model.len() <= 128
-        && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
-}
-
-/// The meta line; one without the provider's model id if that id cannot be carried.
-fn meta_line(meta: &Meta) -> Vec<u8> {
-    meta.to_line()
-        .or_else(|_| Meta { raw_model: None, ..meta.clone() }.to_line())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests (STYLE.md)")]
@@ -519,10 +547,10 @@ mod tests {
             provider.send(kimi_chunk(i)).await.unwrap();
         }
         let (tx, mut rx) = mpsc::channel(64);
-        let hop =
-            Hop { tx: &tx, started: Instant::now(), first_token_max: FIRST_TOKEN_MAX, first: None };
+        let mut hop = Hop::new(&tx, Instant::now(), FIRST_TOKEN_MAX, None);
         let mut marks = Marks::default();
-        let (end, cut) = answer(&mut stream, &mut None, (body, Some(3)), hop, &mut marks).await;
+        let (end, cut) =
+            answer(&mut stream, &mut None, (body, Some(3)), &mut hop, &mut marks).await;
         assert_eq!((end, cut), (End::Closed, true));
         assert!(provider.is_closed(), "the provider's stream is closed, not read on");
         drop(tx);
@@ -545,6 +573,157 @@ mod tests {
     }
 
     const DONE_TEXT: &str = "data: [DONE]\n\n";
+
+    /// One provider chunk of DeepSeek with `rest` after its model.
+    fn deepseek_chunk(rest: &str) -> Bytes {
+        Bytes::from(format!(
+            "data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\
+             \"model\":\"deepseek-ai/DeepSeek-V4.1-Flash\",{rest}}}\n\n"
+        ))
+    }
+
+    /// A DeepSeek answer of three tokens as its provider streams it; `whole` with its finish
+    /// reason, its usage and the end marker, else closed after the last token.
+    fn deepseek_answer(whole: bool) -> Vec<Bytes> {
+        let delta = |delta: &str, finish: &str| {
+            let choice = format!(r#"{{"index":0,"delta":{delta},"finish_reason":{finish}}}"#);
+            deepseek_chunk(&format!(r#""choices":[{choice}]"#))
+        };
+        let mut chunks = vec![delta(r#"{"role":"assistant","content":""}"#, "null")];
+        for text in ["Hello", ", ", "world"] {
+            chunks.push(delta(&format!(r#"{{"content":"{text}"}}"#), "null"));
+        }
+        if whole {
+            chunks.push(delta("{}", r#""stop""#));
+            chunks.push(deepseek_chunk(
+                r#""choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":4}}"#,
+            ));
+            chunks.push(Bytes::from_static(DONE_TEXT.as_bytes()));
+        }
+        chunks
+    }
+
+    /// What the hop is sent for `provider`'s chunks, through the pump's own relay, report and
+    /// writer: for request 1, streamed or as a document, cut at `cut` tokens or not, with the
+    /// timings and the group sn46-hop's captured streams were reported with.
+    async fn pumped(
+        (model, returned): (Model, &'static str),
+        provider: Vec<Bytes>,
+        document: bool,
+        cut: Option<u32>,
+    ) -> Vec<u8> {
+        let cleaner = cleaner(model, RequestId::from_random(1)).unwrap();
+        let mut stream = ProxyStream::new(cleaner, returned, sn46_hop::sse::EVENT_BYTES_MAX);
+        if let Some(limit) = cut {
+            stream.cut_at(limit);
+        }
+        let mut assembler = document.then(Assembler::new);
+        let (chunks, body) = crate::channel::channel();
+        for chunk in provider {
+            chunks.send(chunk).await.unwrap();
+        }
+        drop(chunks);
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut hop = Hop::new(&tx, Instant::now(), FIRST_TOKEN_MAX, None);
+        let mut marks = Marks::default();
+        let ended = answer(&mut stream, &mut assembler, (body, cut), &mut hop, &mut marks).await;
+        let timings = ProxyTimings {
+            verified_micros: 1_200,
+            connected_micros: 0,
+            headers_micros: 250_000,
+            first_token_micros: 400_000,
+            provider_status: 200,
+            reused_connection: false,
+            ttft_ms: 398,
+            tokens_per_sec: 90,
+        };
+        let group = GroupNow { id: 259, capacity: 20, in_flight: 4 };
+        let finish = stream.cleaner().last_finish();
+        assert!(hop.meta(&meta(stream.totals(), ended, timings, group, finish)).await);
+        drop(tx);
+        let mut sent = Vec::new();
+        while let Some(bytes) = rx.recv().await {
+            sent.extend_from_slice(&bytes);
+        }
+        sent
+    }
+
+    /// The wire does not change (Part H): what the pump sends for a provider's answer is, byte
+    /// for byte, the hop stream sn46-hop holds as captured before `HopWriter` wrote it. The
+    /// fixtures are copies of `sn46-hop/tests/fixtures/hop/*.sse`.
+    #[tokio::test]
+    async fn the_pump_writes_the_captured_hop_streams_byte_for_byte() {
+        macro_rules! captured {
+            ($name:literal) => {
+                &include_bytes!(concat!("../tests/fixtures/hop/", $name, ".sse"))[..]
+            };
+        }
+        let deepseek = (Model::DeepSeekV41Flash, "deepseek-ai/DeepSeek-V4.1-Flash");
+        let kimi = (Model::KimiK31Pro, "kimi-k3.1-pro");
+        let kimi_answer = || (0..10).map(kimi_chunk).collect::<Vec<_>>();
+        let cases = [
+            ("stream", captured!("stream"), deepseek, deepseek_answer(true), false, None),
+            ("document", captured!("document"), deepseek, deepseek_answer(true), true, None),
+            ("broken", captured!("broken"), deepseek, deepseek_answer(false), false, None),
+            (
+                "broken-document",
+                captured!("broken-document"),
+                deepseek,
+                deepseek_answer(false),
+                true,
+                None,
+            ),
+            ("cut", captured!("cut"), kimi, kimi_answer(), false, Some(3)),
+            ("cut-document", captured!("cut-document"), kimi, kimi_answer(), true, Some(3)),
+        ];
+        for (name, captured, model, provider, document, cut) in cases {
+            let sent = pumped(model, provider, document, cut).await;
+            let (sent, captured) = (String::from_utf8(sent).unwrap(), str::from_utf8(captured));
+            assert_eq!(sent, captured.unwrap(), "{name}");
+        }
+        assert_eq!(&HopWriter::new().failed()[..], captured!("failed"), "an unrelayable answer");
+    }
+
+    /// What the router reads of a document answer whose text is `text`, JSON-escaped as a
+    /// provider writes it: how many documents, the bytes of the last, and whether it is whole.
+    async fn document_of(text: &str) -> (usize, usize, Option<bool>) {
+        let mut answer = deepseek_answer(true);
+        let pieces = text.as_bytes().chunks(2 * 1024 * 1024).map(|piece| {
+            let piece = str::from_utf8(piece).unwrap();
+            deepseek_chunk(&format!(
+                r#""choices":[{{"index":0,"delta":{{"content":"{piece}"}},"finish_reason":null}}]"#
+            ))
+        });
+        answer.splice(1..=3, pieces);
+        let deepseek = (Model::DeepSeekV41Flash, "deepseek-ai/DeepSeek-V4.1-Flash");
+        let sent = pumped(deepseek, answer, true, None).await;
+        let (mut documents, mut bytes, mut whole) = (0, 0, None);
+        let read = sn46_hop::stream::HopReader::new().feed(&sent, |item| match item {
+            sn46_hop::stream::HopItem::Data { data, .. } => {
+                (documents, bytes) = (documents + 1, data.len());
+            }
+            sn46_hop::stream::HopItem::Meta { meta, .. } => whole = Some(meta.complete),
+            sn46_hop::stream::HopItem::First => {}
+        });
+        assert!(read.is_ok(), "the router reads what was sent: {read:?}");
+        (documents, bytes, whole)
+    }
+
+    /// The text of an answer may be as large as a hop event, and its document is larger: the
+    /// router's reader fails the stream at such an event, so none is sent and the answer ends as
+    /// one that is not whole. Escapes count as written, two bytes for one of the customer's.
+    #[tokio::test]
+    async fn a_document_is_sent_up_to_the_hop_event_limit_and_ends_not_whole_beyond_it() {
+        let most = sn46_hop::sse::EVENT_BYTES_MAX - 8;
+        let (_, small, _) = document_of("aa").await;
+        // Two-byte pieces, split evenly over the provider's events: plain, then all escapes.
+        for piece in ["aa", r"\n"] {
+            let fits = piece.repeat((most - (small - 2)) / 2);
+            assert_eq!(document_of(&fits).await, (1, most - (most - small) % 2, Some(true)));
+            let over = piece.repeat(fits.len() / 2 + 1);
+            assert_eq!(document_of(&over).await, (0, 0, Some(false)), "{piece}");
+        }
+    }
 
     #[test]
     fn a_cut_drops_the_providers_partial_usage_and_never_hides_an_error() {

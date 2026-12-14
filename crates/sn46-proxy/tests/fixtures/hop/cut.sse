@@ -1,0 +1,14 @@
+: sn46-first
+
+data: {"id":"chatcmpl-00000000000000000000000000000001","object":"chat.completion.chunk","model":"moonshotai/Kimi-K3.1-Pro","choices":[{"index":0,"delta":{"reasoning_content":"r0 "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-00000000000000000000000000000001","object":"chat.completion.chunk","model":"moonshotai/Kimi-K3.1-Pro","choices":[{"index":0,"delta":{"reasoning_content":"r1 "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-00000000000000000000000000000001","object":"chat.completion.chunk","model":"moonshotai/Kimi-K3.1-Pro","choices":[{"index":0,"delta":{"content":"t2 "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-00000000000000000000000000000001","object":"chat.completion.chunk","model":"moonshotai/Kimi-K3.1-Pro","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: [DONE]
+
+: sn46-meta v1 {"usage":null,"raw_model":"kimi-k3.1-pro","complete":true,"finish":"length","timings":{"verified_micros":1200,"connected_micros":0,"headers_micros":250000,"first_token_micros":400000,"provider_status":200,"reused_connection":false,"ttft_ms":398,"tokens_per_sec":90},"group":{"id":259,"capacity":20,"in_flight":4}}
+

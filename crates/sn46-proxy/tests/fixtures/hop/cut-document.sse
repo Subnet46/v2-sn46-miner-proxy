@@ -1,0 +1,6 @@
+: sn46-first
+
+data: {"id":"chatcmpl-00000000000000000000000000000001","model":"moonshotai/Kimi-K3.1-Pro","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"t2 ","reasoning_content":"r0 r1 "},"finish_reason":"length"}]}
+
+: sn46-meta v1 {"usage":null,"raw_model":"kimi-k3.1-pro","complete":true,"finish":"length","timings":{"verified_micros":1200,"connected_micros":0,"headers_micros":250000,"first_token_micros":400000,"provider_status":200,"reused_connection":false,"ttft_ms":398,"tokens_per_sec":90},"group":{"id":259,"capacity":20,"in_flight":4}}
+
