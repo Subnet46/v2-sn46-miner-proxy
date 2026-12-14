@@ -213,8 +213,10 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
     let mut reservation =
         Reservation::new(app.clone(), (up.entry.provider, mu.model()), (id, sent), attempt);
     let Some(key) = up.key(id) else {
+        // Cannot happen: the pool chooses among exactly the keys held (`Upstream::new`).
+        debug_assert!(false, "a chosen key is one of the keys held");
         reservation.end(Ending::NotCalled, Report::default());
-        return head(&Head::provider(0, "no key"));
+        return head(&Head::NoKey { provider: up.entry.provider });
     };
     let wait = with_prefill(crate::egress::HEADERS_TIMEOUT, mu.model(), &attempt);
     reservation.dispatched();
