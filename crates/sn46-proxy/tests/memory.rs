@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use http_body_util::BodyExt;
 use sn46_groups::{KeyId, SLOW_CUT_AT};
-use sn46_hop::format::{CompletionStatus, CompletionsPage, CompletionsQuery, Refused};
+use sn46_hop::format::{CompletionStatus, CompletionsPage, CompletionsQuery};
+use sn46_hop::head::Head;
 use sn46_hop::http::hex;
 use sn46_hop::kit::{House, KIT_ROUTER, Kit, Seeds, sample_os};
 use sn46_proxy::devclient::{Client, attempt_headers};
@@ -121,10 +122,13 @@ async fn state_lists_the_groups_and_the_memory_keeps_complete_and_lost_attempts(
     // Another router's query, and a query for another proxy, get nothing.
     let foreign =
         client.completions(&kit.router_key, &query(me, RouterInstance::new(9))).await.unwrap();
-    assert!(matches!(Refused::from_body(&foreign.body), Ok(Refused::Envelope { .. })));
+    let foreign = Head::from_response(foreign.status, &foreign.body);
+    assert!(matches!(foreign, Ok(Head::Envelope { .. })));
     let elsewhere =
         client.completions(&kit.router_key, &query(ProxyIdentity([3; 32]), KIT_ROUTER)).await;
-    assert!(matches!(Refused::from_body(&elsewhere.unwrap().body), Ok(Refused::Envelope { .. })));
+    let elsewhere = elsewhere.unwrap();
+    let elsewhere = Head::from_response(elsewhere.status, &elsewhere.body);
+    assert!(matches!(elsewhere, Ok(Head::Envelope { .. })));
 }
 
 #[tokio::test]
@@ -312,8 +316,8 @@ async fn a_model_the_boot_probe_finds_unserved_is_left_out_and_the_others_serve(
     let asked = model_envelope(me, 20, Model::Qwen38_27b, qwen);
     let refused = client.attempt(&kit.router_key, &asked, qwen).await.unwrap();
     assert_eq!(
-        Refused::from_body(&refused.body).unwrap(),
-        Refused::NoKey { provider: Provider::Fake }
+        Head::from_response(refused.status, &refused.body),
+        Ok(Head::NoKey { provider: Provider::Fake })
     );
     assert_eq!(common::requests(&fake), before, "no provider call for a model left out");
     let glm = br#"{"model":"glm-5.3-flash","messages":[{"role":"user","content":"hi"}]}"#;
@@ -423,7 +427,7 @@ async fn a_busy_refusal_names_the_group_of_the_slot_it_was_sent_to() {
     let first = SlotNo::new(group_id(Provider::Fake, KeyId::new(0).unwrap())).unwrap();
     let to_first = Envelope { slot: first, ..envelope(me, 32) };
     let answer = client.attempt(&kit.router_key, &to_first, BODY).await.unwrap();
-    let Ok(Refused::Busy { group }) = Refused::from_body(&answer.body) else {
+    let Ok(Head::ProviderBusy { group }) = Head::from_response(answer.status, &answer.body) else {
         panic!("{:?}", String::from_utf8_lossy(&answer.body))
     };
     assert_eq!(group.id, first.get(), "the slot's own group, for the router to put on it");

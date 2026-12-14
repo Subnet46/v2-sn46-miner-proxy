@@ -1,9 +1,9 @@
 //! One attempt, `POST /v1/chat/completions` (P0 §1-§3): the envelope check, the model its rate
 //! names (ADR 0028), the provider and key, the one rewrite, the provider call, then the hop stream:
 //! `: sn46-first` at the provider's first token, the cleaned `data:` events (or one assembled
-//! document for a customer who did not stream), and `: sn46-meta v1` last. Refusals before any
-//! provider call are typed bodies; a provider that fails before any answer byte gets a
-//! [`ProviderFault`]. Every attempt holding a key ends through its [`Reservation`]
+//! document for a customer who did not stream), and `: sn46-meta v1` last. Every answer that is
+//! not that stream is a [`Head`]: the refusals before any provider call, and a provider that
+//! fails before any answer byte. Every attempt holding a key ends through its [`Reservation`]
 //! ([`crate::ending`]): every attempt that reached a provider is remembered (`sn46-recall`); a hop
 //! lost mid-answer cancels the provider call and is remembered as `router_gone` with what came so
 //! far (X13).
@@ -15,8 +15,8 @@ use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::{HeaderMap, Response, StatusCode};
 use sn46_groups::{Choice, KeyId, Wish};
-use sn46_hop::format::{EnvelopeWord, GroupNow, Refused};
-use sn46_hop::http::{FAULT_MESSAGE_BYTES_MAX, PROVIDER_FAULT_STATUS, ProviderFault};
+use sn46_hop::format::{EnvelopeWord, GroupNow};
+use sn46_hop::head::Head;
 use sn46_hop::limits::UPLOAD_MAX;
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
@@ -83,14 +83,14 @@ pub async fn chat(
     let max = declared.unwrap_or(usize::MAX).min(sn46_types::request::BODY_BYTES_MAX);
     let (_share, body) = match arrive(app, headers, body, (started, max)).await {
         Ok(arrived) => arrived,
-        Err(refused) => return refusal(refused),
+        Err(refused) => return head(&refused),
     };
     let envelope = match admit(&app.acceptor, chain.as_ref(), headers, &body, clock::now_secs()) {
         Ok(envelope) => envelope,
         Err(reason) => {
             app.counters.refused();
             app.log(&ProxyEvent::EnvelopeRefused { why: why(reason) });
-            return refusal(refused(reason));
+            return head(&refused(reason));
         }
     };
     let verified = started.elapsed();
@@ -99,7 +99,7 @@ pub async fn chat(
         Err(response) => return *response,
     };
     let Ok(outgoing) = outgoing(&envelope, model) else {
-        return fault(&ProviderFault { status: 400, message: "invalid output limit".into() });
+        return head(&Head::provider(400, "invalid output limit"));
     };
     let (up, mu) = served;
     let mut rewritten = Vec::new();
@@ -107,11 +107,9 @@ pub async fn chat(
         Ok(_) => {}
         Err(RewriteError::TooLarge) => {
             app.counters.refused();
-            return refusal(Refused::TooLarge { limit_bytes: u64::from(up.entry.body_bytes_max) });
+            return head(&Head::TooLarge { limit: u64::from(up.entry.body_bytes_max) });
         }
-        Err(_) => {
-            return fault(&ProviderFault { status: 400, message: "unreadable request".into() });
-        }
+        Err(_) => return head(&Head::provider(400, "unreadable request")),
     }
     let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
     let conversation = headers
@@ -134,13 +132,12 @@ fn route<'a>(
     let model = match crate::model::model_of(rated, body) {
         Ok(model) => model,
         Err(ModelError::Unreadable) => {
-            let unreadable = ProviderFault { status: 400, message: "unreadable request".into() };
-            return Err(Box::new(fault(&unreadable)));
+            return Err(Box::new(head(&Head::provider(400, "unreadable request"))));
         }
         Err(error) => {
             app.counters.refused();
             app.log(&ProxyEvent::EnvelopeRefused { why: error.why() });
-            return Err(Box::new(refusal(Refused::Envelope { error: EnvelopeWord::Malformed })));
+            return Err(Box::new(head(&Head::Envelope { error: EnvelopeWord::Malformed })));
         }
     };
     let provider = group_of(envelope.slot).map(|(p, _)| p);
@@ -148,8 +145,8 @@ fn route<'a>(
         app.counters.refused();
         return Err(Box::new(match provider {
             // No key for the provider, or it does not serve the model here.
-            Some(provider) => refusal(Refused::NoKey { provider }),
-            None => refusal(refused(sn46_hop::accept::Refusal::Malformed)),
+            Some(provider) => head(&Head::NoKey { provider }),
+            None => head(&refused(sn46_hop::accept::Refusal::Malformed)),
         }));
     };
     Ok((served, model))
@@ -163,12 +160,12 @@ async fn arrive(
     headers: &HeaderMap,
     body: Incoming,
     (started, max): (Instant, usize),
-) -> Result<(OwnedSemaphorePermit, Bytes), Refused> {
+) -> Result<(OwnedSemaphorePermit, Bytes), Head> {
     let mut watch = Watch::new(app, headers, started);
     let Some(share) = app.budget.take(max, crate::budget::WAIT).await else {
         watch.done();
         app.counters.refused();
-        return Err(Refused::Busy { group: GroupNow { id: 0, capacity: 0, in_flight: 0 } });
+        return Err(Head::busy(GroupNow { id: 0, capacity: 0, in_flight: 0 }));
     };
     watch.reading();
     // Within the upload deadline: a stalled body gives its share of the budget back.
@@ -178,8 +175,7 @@ async fn arrive(
         Ok(body) => Ok((share, body)),
         Err(unread) => {
             app.log(&unread.event(Claimed::from_headers(headers), started.elapsed()));
-            let limit_bytes = u64::try_from(max).unwrap_or(u64::MAX);
-            Err(Refused::TooLarge { limit_bytes })
+            Err(Head::TooLarge { limit: u64::try_from(max).unwrap_or(u64::MAX) })
         }
     }
 }
@@ -206,12 +202,11 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
         Choice::Key(id) => id,
         Choice::Busy => {
             app.counters.refused();
-            let group = asked(up.entry.provider, mu, attempt.envelope.slot, now_ms);
-            return refusal(Refused::Busy { group });
+            return head(&Head::busy(asked(up.entry.provider, mu, attempt.envelope.slot, now_ms)));
         }
         Choice::NoLiveKey => {
             app.counters.refused();
-            return refusal(Refused::NoKey { provider: up.entry.provider });
+            return head(&Head::NoKey { provider: up.entry.provider });
         }
     };
     // From here every way out gives the key back, a dropped future included.
@@ -219,7 +214,7 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
         Reservation::new(app.clone(), (up.entry.provider, mu.model()), (id, sent), attempt);
     let Some(key) = up.key(id) else {
         reservation.end(Ending::NotCalled, Report::default());
-        return fault(&ProviderFault { status: 0, message: "no key".into() });
+        return head(&Head::provider(0, "no key"));
     };
     let wait = with_prefill(crate::egress::HEADERS_TIMEOUT, mu.model(), &attempt);
     reservation.dispatched();
@@ -227,7 +222,7 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
         Err(error) => {
             let timed_out = matches!(error, crate::egress::EgressError::Timeout);
             reservation.end(Ending::Unreachable { timed_out }, Report::default());
-            fault(&ProviderFault { status: 0, message: "the provider could not be reached".into() })
+            head(&Head::provider(0, "the provider could not be reached"))
         }
         Ok(response) if response.status() != StatusCode::OK => {
             provider_refused((served, reservation), &attempt, response).await
@@ -272,11 +267,11 @@ async fn provider_refused(
         ProxyTimings { provider_status: status, headers_micros, ..ProxyTimings::default() };
     let detail = Some(Detail::from_untrusted(&message));
     reservation.end(Ending::Refused(refusal), Report { timings, detail, ..Report::default() });
-    fault(&ProviderFault { status, message })
+    head(&Head::provider(status, &message))
 }
 
 /// A provider's error text with the key cut out, then scrubbed of provider names and the model's
-/// upstream id (ADR 0011).
+/// upstream id (ADR 0011). The head cuts it to the length it carries.
 fn scrub((up, mu): Served<'_>, id: KeyId, text: &[u8]) -> String {
     let raw = String::from_utf8_lossy(text);
     let raw = match up.key(id) {
@@ -285,17 +280,11 @@ fn scrub((up, mu): Served<'_>, id: KeyId, text: &[u8]) -> String {
     };
     let scrubbed =
         sn46_types::error::Scrubbed::from_provider(&raw, mu.model(), mu.entry.upstream_model);
-    let mut message = scrubbed.as_str().to_owned();
-    let mut cut = message.len().min(FAULT_MESSAGE_BYTES_MAX);
-    while !message.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
-    message.truncate(cut);
-    message
+    scrubbed.as_str().to_owned()
 }
 
-/// The group a `busy` refusal reports: the one the router's slot names (its key's group, merged or
-/// not), whose numbers the router puts on that slot; else the fullest group of `mu`.
+/// The group a full or busy head reports: the one the router's slot names (its key's group, merged
+/// or not), whose numbers the router puts on that slot; else the fullest group of `mu`.
 fn asked(provider: Provider, mu: &ModelUpstream, slot: SlotNo, now_ms: u64) -> GroupNow {
     let pool = mu.pool();
     let named = crate::upstream::group_of(slot)
@@ -310,16 +299,10 @@ fn asked(provider: Provider, mu: &ModelUpstream, slot: SlotNo, now_ms: u64) -> G
     })
 }
 
-/// A refusal before any provider call (P0 §2).
-pub fn refusal(refused: Refused) -> Response<Body> {
-    let status = StatusCode::from_u16(refused.status()).unwrap_or(StatusCode::FORBIDDEN);
-    json(status, refused.to_body())
-}
-
-/// The provider failed before any answer byte.
-fn fault(fault: &ProviderFault) -> Response<Body> {
-    let status = StatusCode::from_u16(PROVIDER_FAULT_STATUS).unwrap_or(StatusCode::BAD_GATEWAY);
-    json(status, fault.to_body())
+/// The answer to an attempt that is not its stream (P0 §2).
+pub fn head(head: &Head) -> Response<Body> {
+    let (status, body) = head.to_response();
+    json(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), body)
 }
 
 fn sse(body: crate::channel::ChannelBody) -> Response<Body> {
@@ -440,6 +423,29 @@ mod tests {
         }
         // The stream stays open (unless reset) while the test reads the log.
         std::mem::forget(stream);
+    }
+
+    /// A provider's error text reaches a head, and the log, only without the key that was sent.
+    #[tokio::test]
+    async fn a_providers_error_text_is_put_in_a_head_without_the_key() {
+        const KEY: &str = "sk-test-0000000000000000";
+        let entry = sn46_providers::entry(Provider::DeepInfra).unwrap();
+        let keys = crate::config::ProviderKeys {
+            entry,
+            keys: vec![crate::config::ApiKey::parse(KEY).unwrap()],
+            models: vec![Model::KimiK31Pro],
+        };
+        let up = Upstream::new(keys, "http://127.0.0.1:1/".to_owned()).unwrap();
+        let app = crate::app::for_tests(std::io::sink(), vec![up]);
+        let served = app.served(Provider::DeepInfra, Model::KimiK31Pro).unwrap();
+        let text = format!("Incorrect API key provided: {KEY}. {} {KEY}", "x".repeat(600));
+        let message = scrub(served, KeyId::new(0).unwrap(), text.as_bytes());
+        assert!(message.contains("Incorrect API key provided: [key]."), "{message}");
+        let (status, body) = Head::provider(401, &message).to_response();
+        let body = String::from_utf8(body).unwrap();
+        assert_eq!(status, 502);
+        assert!(body.contains("[key]") && !body.contains(KEY), "{body}");
+        assert!(!format!("{:?}", Detail::from_untrusted(&message)).contains(KEY));
     }
 
     fn ids() -> String {
