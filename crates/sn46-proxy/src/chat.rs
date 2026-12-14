@@ -17,6 +17,7 @@ use hyper::{HeaderMap, Response, StatusCode};
 use sn46_groups::{Choice, KeyId, Wish};
 use sn46_hop::format::{EnvelopeWord, GroupNow, Refused};
 use sn46_hop::http::{FAULT_MESSAGE_BYTES_MAX, PROVIDER_FAULT_STATUS, ProviderFault};
+use sn46_hop::limits::UPLOAD_MAX;
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
 use sn46_log::trace::ProxyTimings;
@@ -33,7 +34,7 @@ use crate::ending::{Ending, Refusal};
 use crate::model::ModelError;
 use crate::pump::pump;
 use crate::reservation::{Report, Reservation};
-use crate::server::{UPLOAD_DEADLINE, json, read_body};
+use crate::server::{json, read_body};
 use crate::upload::{Claimed, Watch, read_attempt};
 use crate::upstream::{ModelUpstream, Upstream, group_of};
 use crate::{Body, clock};
@@ -45,6 +46,27 @@ pub type Served<'a> = (&'a Upstream, &'a ModelUpstream);
 pub const ERROR_BODY_BYTES_MAX: usize = 64 * 1024;
 /// How long a provider's error answer may take to arrive.
 pub const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an attempt's body may take to arrive here: [`UPLOAD_MAX`], the router's own upload
+/// deadline from its send, less [`UPLOAD_MARGIN`]. The router's clock starts before ours, so at
+/// one deadline for both it always gave up first, and an unfinished upload was its own timeout,
+/// never our `upload_unfinished` (deepen run, 16 Dec: our head 86 ms too late).
+const UPLOAD_DEADLINE: Duration = UPLOAD_MAX.saturating_sub(UPLOAD_MARGIN);
+/// What our upload deadline leaves before the router's: the wait for a share of the body budget,
+/// which comes before our clock starts, then [`HOP_ANSWER_MAX`].
+const UPLOAD_MARGIN: Duration = Duration::from_secs(5);
+/// A slow hop's round trip plus the head's write. The deepen run's Phala hop, its uplink full
+/// with a 12 MiB body, put our clock 86 ms behind the router's: this is over ten round trips.
+const HOP_ANSWER_MAX: Duration = Duration::from_secs(2);
+
+sn46_types::static_check!(
+    UPLOAD_DEADLINE.as_millis() < UPLOAD_MAX.as_millis(),
+    "the proxy answers an unfinished upload before the router gives up on it"
+);
+sn46_types::static_check!(
+    UPLOAD_MARGIN.saturating_sub(crate::budget::WAIT).as_millis() >= HOP_ANSWER_MAX.as_millis(),
+    "the margin covers the budget wait before our clock, a slow hop's round trip and the write"
+);
 
 /// `POST /v1/chat/completions`.
 pub async fn chat(
@@ -460,7 +482,7 @@ mod tests {
     async fn an_upload_past_its_deadline_is_logged_with_what_had_come() {
         let lines = Lines::default();
         upload(app(lines.clone()), Duration::from_millis(10), None).await;
-        tokio::time::sleep(UPLOAD_DEADLINE + Duration::from_secs(1)).await;
+        tokio::time::sleep(UPLOAD_MAX + Duration::from_secs(1)).await;
         let line = lines.wait_for("UploadTimedOut").await.unwrap();
         assert!(line.contains(&format!("{} bytes=1000 elapsed_ms=", ids())), "{line}");
     }

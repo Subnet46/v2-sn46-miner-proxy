@@ -120,9 +120,7 @@ fn envelope(
         stream,
         hedge: false,
         body_sha256: body_hash(BODY),
-        expires_at: sn46_types::ids::UnixSecs::new(
-            now.get() + sn46_proxy::trust::ENVELOPE_LIFE_SECS,
-        ),
+        expires_at: sn46_types::ids::UnixSecs::new(now.get() + sn46_hop::limits::ENVELOPE_SECS),
         payee: Payee::House,
         billing: Billing {
             customer: CustomerId::new(1),
