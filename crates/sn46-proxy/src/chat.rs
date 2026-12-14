@@ -166,7 +166,7 @@ async fn arrive(
     let Some(share) = app.budget.take(max, crate::budget::WAIT).await else {
         watch.done();
         app.counters.refused();
-        return Err(Head::busy(GroupNow { id: 0, capacity: 0, in_flight: 0 }));
+        return Err(Head::Full { group: None });
     };
     watch.reading();
     // Within the upload deadline: a stalled body gives its share of the budget back.
@@ -560,6 +560,18 @@ mod tests {
         let _answer = upload(app, Duration::from_millis(200), Some(h2::Reason::CANCEL)).await;
         let line = lines.wait_for("AttemptCancelled").await.unwrap();
         assert!(line.contains(&format!("{} stage=budget bytes=0 elapsed_ms=", ids())), "{line}");
+        drop(all);
+    }
+
+    /// It was a busy group with id 0 and capacity 0, which names no group of this proxy.
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_with_no_room_for_a_body_is_full_and_names_no_group() {
+        let app = app(Lines::default());
+        let all = app.budget.take(usize::MAX, Duration::from_secs(1)).await.unwrap();
+        let response = upload(app, Duration::from_millis(10), None).await;
+        let (status, body) = answered(response).await;
+        assert_eq!((status, body.as_str()), (429, r#"{"head":"full","group":null}"#));
+        assert_eq!(Head::from_response(status, body.as_bytes()), Ok(Head::Full { group: None }));
         drop(all);
     }
 
