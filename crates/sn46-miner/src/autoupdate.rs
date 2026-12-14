@@ -38,12 +38,28 @@ pub enum Step {
     },
 }
 
-/// The snapshot's version and its release records, from control's signed snapshot bytes.
-pub fn releases(signed_snapshot: &[u8]) -> Result<(u64, Vec<SignedRelease>), AutoupdateError> {
+/// The snapshot's release records, and its version only when the snapshot's own signature opens
+/// at `now` (root → issuer → control, then control's signature over the bytes). Freshness is
+/// judged and remembered by the version, so it is never believed from bytes nobody signed: a
+/// forged snapshot naming the highest version would make every later, genuine one "older than
+/// seen" (issue 07). The records need no such check here: each is taken only under the root's
+/// own signature, whatever carried it (ADR 0024).
+///
+/// The updater holds no revocation list of its own, so a control key revoked since is not told
+/// from a current one here; its delegation ends within 7 days (ADR 0016).
+pub fn releases(
+    signed_snapshot: &[u8],
+    root: &PublicKey,
+    now: UnixSecs,
+) -> Result<(Option<u64>, Vec<SignedRelease>), AutoupdateError> {
     let signed = sn46_hop::signed::SignedSnapshot::from_bytes(signed_snapshot)
         .map_err(|_| AutoupdateError::Snapshot)?;
     let snapshot = Snapshot::parse(&signed.bytes).map_err(|_| AutoupdateError::Snapshot)?;
-    Ok((snapshot.version(), snapshot.releases().to_vec()))
+    let none_revoked = sn46_types::trust::RevocationList::default();
+    let trust = sn46_hop::signed::Trust { root, revoked: &none_revoked };
+    let opened = signed.open(trust, now, 0, sn46_hop::crypto::ed25519_valid).ok();
+    debug_assert!(opened.as_ref().is_none_or(|s| s.version() == snapshot.version()));
+    Ok((opened.map(|s| s.version()), snapshot.releases().to_vec()))
 }
 
 /// Most revoked versions remembered.
@@ -90,9 +106,15 @@ impl Memory {
     }
 }
 
-/// Whether a snapshot of `version` may be acted on: never one older than the newest seen.
-pub const fn fresh_enough(memory: &Memory, version: u64) -> bool {
-    version >= memory.seen_snapshot
+/// The newest signed snapshot version seen once a round read `version` ([`releases`]): a signed
+/// one moves it, an unsigned one (`None`) leaves it. `Err` is a signed version older than the
+/// newest seen: a stale or replayed snapshot, not acted on.
+pub const fn seen_after(memory: &Memory, version: Option<u64>) -> Result<u64, u64> {
+    match version {
+        Some(version) if version < memory.seen_snapshot => Err(version),
+        Some(version) => Ok(version),
+        None => Ok(memory.seen_snapshot),
+    }
 }
 
 /// The revoked versions in `records` (root-signed) added to those remembered.
@@ -246,8 +268,98 @@ mod tests {
         let m = Memory { running: 3, seen_snapshot: 12, revoked: vec![2, 5] };
         assert_eq!(Memory::parse(&m.to_text()), Some(m.clone()));
         assert_eq!(Memory::parse("4\n"), Some(Memory { running: 4, ..Memory::default() }));
-        assert!(!fresh_enough(&m, 11));
-        assert!(fresh_enough(&m, 12));
+        assert_eq!(seen_after(&m, Some(11)), Err(11));
+        assert_eq!(seen_after(&m, Some(12)), Ok(12));
+    }
+
+    const NOW: UnixSecs = UnixSecs::new(1_800_000_000);
+
+    /// The keys of one control plane: a root, its issuer, the control instance.
+    fn keys(seed: u8) -> [SigningKey; 3] {
+        [seed, seed + 1, seed + 2].map(|s| SigningKey::from_seed(&[s; 32]).unwrap())
+    }
+
+    /// An empty snapshot of `version` on the wire, signed root → issuer → control by `keys`.
+    fn carrier(keys: &[SigningKey; 3], version: u64) -> sn46_hop::signed::SignedSnapshot {
+        use sn46_types::ids::RouterInstance;
+        use sn46_types::snapshot::SnapshotParts;
+        use sn46_types::trust::{
+            Delegation, DelegationKind, RevocationList, SignedDelegation, SignedRevocations,
+        };
+        let [root, issuer, control] = keys;
+        let delegate = |parent: &SigningKey, kind: DelegationKind, child: &SigningKey| {
+            let not_after = UnixSecs::new(NOW.get() + kind.lifetime_secs_max());
+            let instance = RouterInstance::new(u16::from(kind != DelegationKind::Issuer));
+            let delegation =
+                Delegation::new(kind, instance, child.public_key(), NOW, not_after).unwrap();
+            SignedDelegation { signature: parent.sign(&delegation.to_bytes()), delegation }
+        };
+        let list = RevocationList::new(1, Vec::new()).unwrap();
+        let parts = SnapshotParts {
+            version,
+            issued_at: NOW,
+            proxies: Vec::new(),
+            policies: Vec::new(),
+            whitelist: Vec::new(),
+            excluded: Vec::new(),
+            rates: Vec::new(),
+            speed: Vec::new(),
+            revocations: SignedRevocations { signature: issuer.sign(&list.to_bytes()), list },
+        };
+        let bytes = Snapshot::new(parts).unwrap().to_bytes();
+        sn46_hop::signed::SignedSnapshot {
+            issuer: delegate(root, DelegationKind::Issuer, issuer),
+            control: delegate(issuer, DelegationKind::Control, control),
+            signature: control.sign(&bytes),
+            bytes,
+        }
+    }
+
+    /// The version a round reads from `wire` under the root of `ours`.
+    fn version_read(
+        ours: &[SigningKey; 3],
+        wire: &sn46_hop::signed::SignedSnapshot,
+    ) -> Option<u64> {
+        releases(&wire.to_bytes(), &ours[0].public_key(), NOW).unwrap().0
+    }
+
+    /// Issue 07: a forged carrier naming the highest version was remembered as seen, and every
+    /// genuine snapshot after it was refused as older.
+    #[test]
+    fn a_snapshot_with_a_bad_signature_does_not_move_the_seen_version() {
+        let (ours, forger) = (keys(1), keys(50));
+        let mut memory = Memory { running: 3, seen_snapshot: 12, revoked: Vec::new() };
+        let forged = version_read(&ours, &carrier(&forger, u64::MAX));
+        memory.seen_snapshot = seen_after(&memory, forged).unwrap();
+        assert_eq!(memory.seen_snapshot, 12, "nobody we trust signed that version");
+        let genuine = version_read(&ours, &carrier(&ours, 13));
+        assert_eq!(seen_after(&memory, genuine), Ok(13), "the next real snapshot is not blocked");
+    }
+
+    #[test]
+    fn an_unsigned_newer_version_is_not_believed() {
+        let ours = keys(1);
+        let memory = Memory { running: 3, seen_snapshot: 12, revoked: Vec::new() };
+        // Our chain, and bytes control never signed: a newer version under an older signature.
+        let unsigned = sn46_hop::signed::SignedSnapshot {
+            bytes: carrier(&ours, 99).bytes,
+            ..carrier(&ours, 13)
+        };
+        assert_eq!(version_read(&ours, &unsigned), None);
+        assert_eq!(seen_after(&memory, None), Ok(12));
+        // Signed, by a control whose delegation has ended.
+        let wire = carrier(&ours, 99).to_bytes();
+        let later = UnixSecs::new(NOW.get() + 8 * 24 * 3_600);
+        assert_eq!(releases(&wire, &ours[0].public_key(), later).unwrap().0, None);
+    }
+
+    #[test]
+    fn a_signed_newer_snapshot_moves_the_seen_version_and_a_signed_older_one_is_refused() {
+        let ours = keys(1);
+        let memory = Memory { running: 3, seen_snapshot: 12, revoked: Vec::new() };
+        assert_eq!(seen_after(&memory, version_read(&ours, &carrier(&ours, 13))), Ok(13));
+        assert_eq!(seen_after(&memory, version_read(&ours, &carrier(&ours, 12))), Ok(12));
+        assert_eq!(seen_after(&memory, version_read(&ours, &carrier(&ours, 11))), Err(11));
     }
 
     #[test]

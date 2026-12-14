@@ -131,21 +131,22 @@ async fn autoupdate_round(
     control: &Control,
     log: &sn46_log::sink::Logger,
 ) -> Result<(), String> {
-    use sn46_miner::autoupdate::{Memory, Step, decide, fresh_enough, releases, remember_revoked};
+    use sn46_miner::autoupdate::{Memory, Step, decide, releases, remember_revoked, seen_after};
     use sn46_types::release::{Component, Want};
     let wire = control.snapshot().await.map_err(|e| e.to_string())?;
-    let (version, records) = releases(&wire).map_err(|e| e.to_string())?;
+    let now = now_secs();
+    let (version, records) =
+        releases(&wire, &a.root, sn46_types::ids::UnixSecs::new(now)).map_err(|e| e.to_string())?;
     let memory =
         std::fs::read_to_string(&a.state).ok().and_then(|t| Memory::parse(&t)).unwrap_or_default();
-    if !fresh_enough(&memory, version) {
-        return Err(format!("snapshot v{version} is older than v{} seen", memory.seen_snapshot));
-    }
+    // Only a version control signed is compared or remembered.
+    let seen_snapshot = seen_after(&memory, version)
+        .map_err(|v| format!("snapshot v{v} is older than v{} seen", memory.seen_snapshot))?;
     let dev = cfg!(feature = "dev");
     let revoked = remember_revoked(&memory, &records, &a.root, dev);
     let running = memory.running;
-    let mut memory = Memory { seen_snapshot: version, revoked, ..memory };
+    let mut memory = Memory { seen_snapshot, revoked, ..memory };
     std::fs::write(&a.state, memory.to_text()).map_err(|e| e.to_string())?;
-    let now = now_secs();
     let want = Want { component: Component::Proxy, dev, root: &a.root };
     let step =
         decide(&records, running, &memory.revoked, &want, sn46_types::ids::UnixSecs::new(now));
