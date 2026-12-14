@@ -20,7 +20,7 @@ use sn46_types::ids::{Model, Provider};
 use crate::app::App;
 use crate::attempt::Attempt;
 use crate::clock;
-use crate::ending::{Count, Ending, Refusal, Stage, closing};
+use crate::ending::{Count, Ending, Refusal, Said, Stage, closing};
 use crate::judge::Judge;
 use crate::upload::Claimed;
 use crate::upstream::{ModelUpstream, Upstream, group_id, view_id};
@@ -203,17 +203,15 @@ impl Reservation {
             _ => return,
         };
         let status = refusal.status;
-        match status {
-            429 => {}
-            401..=403 => {
-                if status == 402
-                    && let Some((up, _)) = self.upstream()
-                {
+        match refusal.said() {
+            Said::Nothing => {}
+            Said::KeyRefused { unpaid } => {
+                if unpaid && let Some((up, _)) = self.upstream() {
                     up.balances().unpaid(self.id(), clock::now_ms());
                 }
                 self.app.log(&ProxyEvent::KeyRefused { slot, provider, status });
             }
-            _ => {
+            Said::ProviderError => {
                 let detail = detail.cloned().unwrap_or_else(|| Detail::from_untrusted(""));
                 self.app.log(&ProxyEvent::ProviderError { slot, provider, status, detail });
             }

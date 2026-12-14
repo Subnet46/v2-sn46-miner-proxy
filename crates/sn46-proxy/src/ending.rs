@@ -9,6 +9,7 @@
 
 use sn46_groups::Outcome;
 use sn46_hop::format::CompletionStatus;
+use sn46_hop::head::Meaning;
 
 /// Where an attempt was when the router went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,14 +44,40 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    /// What the key's pool learns: busy for a while, a key the provider refuses, or nothing.
+    /// What the key's pool learns: busy for a while, a key the provider refuses (an unpaid
+    /// account's too), or nothing.
     pub const fn outcome(self, sent: u32) -> Outcome {
-        match self.status {
-            429 => Outcome::Refused { retry_after_ms: self.retry_after_ms, sent },
-            401..=403 => Outcome::Dead,
-            _ => Outcome::Failed,
+        match Meaning::of(self.status) {
+            Meaning::Busy => Outcome::Refused { retry_after_ms: self.retry_after_ms, sent },
+            Meaning::KeyRefused | Meaning::Unpaid => Outcome::Dead,
+            Meaning::Request(_) | Meaning::Timeout | Meaning::Unreachable | Meaning::Failed => {
+                Outcome::Failed
+            }
         }
     }
+
+    /// What the log says of it.
+    pub const fn said(self) -> Said {
+        match Meaning::of(self.status) {
+            Meaning::Busy => Said::Nothing,
+            Meaning::KeyRefused => Said::KeyRefused { unpaid: false },
+            Meaning::Unpaid => Said::KeyRefused { unpaid: true },
+            Meaning::Request(_) | Meaning::Timeout | Meaning::Unreachable | Meaning::Failed => {
+                Said::ProviderError
+            }
+        }
+    }
+}
+
+/// What the log says of a provider's refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// Nothing: a busy account is the pool's to learn, not an error.
+    Nothing,
+    /// The provider refuses the key; `unpaid` when its account has nothing left (ADR 0027).
+    KeyRefused { unpaid: bool },
+    /// The provider failed the call.
+    ProviderError,
 }
 
 /// Where an answer's bytes went.
@@ -312,6 +339,26 @@ mod tests {
             let got = closing(dropped, SENT, false);
             assert_eq!(got.remembered, Some(Failed), "a recovering router settles no failed entry");
             assert_eq!(got.outcome, refusal(status).outcome(SENT));
+        }
+    }
+
+    /// The status tables this module and the reservation held before `Meaning` (Part H).
+    #[test]
+    fn every_status_teaches_the_pool_and_is_logged_as_before_meaning() {
+        for status in 0..=599 {
+            let refusal = refusal(status);
+            let outcome = match status {
+                429 => Outcome::Refused { retry_after_ms: Some(2_000), sent: SENT },
+                401..=403 => Outcome::Dead,
+                _ => Outcome::Failed,
+            };
+            assert_eq!(refusal.outcome(SENT), outcome, "{status}");
+            let said = match status {
+                429 => Said::Nothing,
+                401..=403 => Said::KeyRefused { unpaid: status == 402 },
+                _ => Said::ProviderError,
+            };
+            assert_eq!(refusal.said(), said, "{status}");
         }
     }
 

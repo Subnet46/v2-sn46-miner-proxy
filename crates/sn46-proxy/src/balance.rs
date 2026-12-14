@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use sn46_groups::KeyId;
 use sn46_hop::format::RUNWAY_WARN_SECS;
+use sn46_hop::head::Meaning;
 use sn46_log::events::ProxyEvent;
 
 use crate::app::App;
@@ -67,7 +68,7 @@ async fn read_one(app: Arc<App>, upstream: usize, index: usize, now_ms: u64) {
             }
             Err(_) => Some(200),
         },
-        Ok((402, _)) => {
+        Ok((status, _)) if unpaid(status) => {
             up.balances().unpaid(id, now_ms);
             None
         }
@@ -80,6 +81,11 @@ async fn read_one(app: Arc<App>, upstream: usize, index: usize, now_ms: u64) {
         let (provider, group) = (up.entry.provider, group_of(up, id));
         app.log(&ProxyEvent::BalanceUnread { provider, group, status: failed.unwrap_or(0) });
     }
+}
+
+/// Whether a balance read's status says the account has nothing left.
+const fn unpaid(status: u16) -> bool {
+    matches!(Meaning::of(status), Meaning::Unpaid)
 }
 
 /// `runway_low` for each key of `up` whose account lasts under [`RUNWAY_WARN_SECS`].
@@ -121,4 +127,17 @@ fn balance_url(up: &Upstream, url: &str) -> String {
     }
     let _ = up;
     url.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one status this module read before `Meaning` (Part H).
+    #[test]
+    fn every_status_marks_the_account_unpaid_or_not_as_before_meaning() {
+        for status in 0..=599 {
+            assert_eq!(unpaid(status), status == 402, "{status}");
+        }
+    }
 }
