@@ -915,6 +915,32 @@ mod tests {
         assert!(read.is_ok() && whole == Some(false), "{read:?} {whole:?}");
     }
 
+    /// The hop's writer puts `data: ` before each line, and the reader joins them again.
+    #[tokio::test]
+    async fn a_usage_object_split_over_data_lines_reaches_the_router_as_one_document() {
+        let mut answer = deepseek_answer(true);
+        answer[5] = Bytes::from_static(
+            b"data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[],\
+              \"usage\":{\"prompt_tokens\":12,\ndata: \"completion_tokens\":3,\r\n\
+              data: \"total_tokens\":15}}\n\n",
+        );
+        let deepseek = (Model::DeepSeekV41Flash, "deepseek-ai/DeepSeek-V4.1-Flash");
+        let sent = pumped(deepseek, answer, true, None).await;
+        let mut reader = sn46_hop::stream::HopReader::new();
+        let mut documents = Vec::new();
+        let read = reader.feed(&sent, |item| {
+            if let sn46_hop::stream::HopItem::Data { data, .. } = item {
+                documents.push(data.to_vec());
+            }
+        });
+        assert!(read.is_ok() && reader.end(|_| {}).is_ok());
+        assert_eq!(documents.len(), 1, "one data event");
+        let document: serde_json::Value = serde_json::from_slice(&documents[0]).unwrap();
+        assert_eq!(document["usage"]["prompt_tokens"], 12);
+        assert_eq!(document["usage"]["total_tokens"], 15);
+        assert_eq!(document["choices"][0]["message"]["content"], "Hello, world");
+    }
+
     #[test]
     fn a_cut_drops_the_providers_partial_usage_and_never_hides_an_error() {
         let counts =
