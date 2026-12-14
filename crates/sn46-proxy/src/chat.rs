@@ -68,48 +68,57 @@ sn46_types::static_check!(
     "the margin covers the budget wait before our clock, a slow hop's round trip and the write"
 );
 
-/// `POST /v1/chat/completions`.
+/// `POST /v1/chat/completions`. Every refusal made before a provider is called passes here and
+/// is counted here, once (Codex pass 2): what a provider did is counted where the call ends.
 pub async fn chat(
     app: &Arc<App>,
     chain: Option<Presented>,
     headers: &HeaderMap,
     body: Incoming,
 ) -> Response<Body> {
+    match serve(app, chain, headers, body).await {
+        Ok(answer) => answer,
+        Err(refusal) => {
+            app.counters.refused();
+            head(&refusal)
+        }
+    }
+}
+
+/// The provider's answer to the attempt, or the head it is refused with before any provider call.
+async fn serve(
+    app: &Arc<App>,
+    chain: Option<Presented>,
+    headers: &HeaderMap,
+    body: Incoming,
+) -> Result<Response<Body>, Head> {
     let started = Instant::now();
     let declared = headers
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     let max = declared.unwrap_or(usize::MAX).min(sn46_types::request::BODY_BYTES_MAX);
-    let (_share, body) = match arrive(app, headers, body, (started, max)).await {
-        Ok(arrived) => arrived,
-        Err(refused) => return head(&refused),
-    };
+    let (_share, body) = arrive(app, headers, body, (started, max)).await?;
     let envelope = match admit(&app.acceptor, chain.as_ref(), headers, &body, clock::now_secs()) {
         Ok(envelope) => envelope,
         Err(reason) => {
-            app.counters.refused();
             app.log(&ProxyEvent::EnvelopeRefused { why: why(reason) });
-            return head(&refused(reason));
+            return Err(refused(reason));
         }
     };
     let verified = started.elapsed();
-    let (served, model) = match route(app, &envelope, &body) {
-        Ok(routed) => routed,
-        Err(response) => return *response,
-    };
+    let (served, model) = route(app, &envelope, &body)?;
     let Some(outgoing) = outgoing(&envelope, model) else {
-        return head(&refused(sn46_hop::accept::Refusal::Malformed));
+        return Err(refused(sn46_hop::accept::Refusal::Malformed));
     };
     let (up, mu) = served;
     let mut rewritten = Vec::new();
     match mu.rewrite.apply(&body, outgoing, &mut rewritten) {
         Ok(_) => {}
         Err(RewriteError::TooLarge) => {
-            app.counters.refused();
-            return head(&Head::TooLarge { limit: u64::from(up.entry.body_bytes_max) });
+            return Err(Head::TooLarge { limit: u64::from(up.entry.body_bytes_max) });
         }
-        Err(_) => return head(&Head::ProxyFault { why: ProxyWhy::RequestUnreadable }),
+        Err(_) => return Err(Head::ProxyFault { why: ProxyWhy::RequestUnreadable }),
     }
     let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
     let conversation = headers
@@ -119,36 +128,29 @@ pub async fn chat(
     call(app, served, attempt, Bytes::from(rewritten)).await
 }
 
-/// The model the attempt is for and the upstream that serves it, or the answer refusing it. A rate
+/// The model the attempt is for and the upstream that serves it, or the head refusing it. A rate
 /// this proxy has no card for, or a body naming another model than the card, is refused as a
 /// malformed envelope before any provider call (ADR 0028): the router signed what it should not
 /// have, or this proxy lacks its snapshot, and another attempt from the router is no use.
-fn route<'a>(
-    app: &'a App,
-    envelope: &Envelope,
-    body: &[u8],
-) -> Result<(Served<'a>, Model), Box<Response<Body>>> {
+fn route<'a>(app: &'a App, envelope: &Envelope, body: &[u8]) -> Result<(Served<'a>, Model), Head> {
     let rated = app.rates().model(envelope.billing.rate);
     let model = match crate::model::model_of(rated, body) {
         Ok(model) => model,
         Err(ModelError::Unreadable) => {
-            let unreadable = Head::ProxyFault { why: ProxyWhy::RequestUnreadable };
-            return Err(Box::new(head(&unreadable)));
+            return Err(Head::ProxyFault { why: ProxyWhy::RequestUnreadable });
         }
         Err(error) => {
-            app.counters.refused();
             app.log(&ProxyEvent::EnvelopeRefused { why: error.why() });
-            return Err(Box::new(head(&Head::Envelope { error: EnvelopeWord::Malformed })));
+            return Err(Head::Envelope { error: EnvelopeWord::Malformed });
         }
     };
     let provider = group_of(envelope.slot).map(|(p, _)| p);
     let Some(served) = provider.and_then(|p| app.served(p, model)) else {
-        app.counters.refused();
-        return Err(Box::new(match provider {
+        return Err(match provider {
             // No key for the provider, or it does not serve the model here.
-            Some(provider) => head(&Head::NoKey { provider }),
-            None => head(&refused(sn46_hop::accept::Refusal::Malformed)),
-        }));
+            Some(provider) => Head::NoKey { provider },
+            None => refused(sn46_hop::accept::Refusal::Malformed),
+        });
     };
     Ok((served, model))
 }
@@ -165,7 +167,6 @@ async fn arrive(
     let mut watch = Watch::new(app, headers, started);
     let Some(share) = app.budget.take(max, crate::budget::WAIT).await else {
         watch.done();
-        app.counters.refused();
         return Err(Head::Full { group: None });
     };
     watch.reading();
@@ -190,8 +191,14 @@ fn outgoing(envelope: &Envelope, model: Model) -> Option<Outgoing> {
     Some(Outgoing { mode: model.mode(), limit: limit?, stream: true })
 }
 
-/// Chooses a key and calls the provider; streams its answer back, or says why not.
-async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes) -> Response<Body> {
+/// Chooses a key and calls the provider; streams its answer back, or says what the provider did.
+/// `Err` when no provider was called.
+async fn call(
+    app: &Arc<App>,
+    served: Served<'_>,
+    attempt: Attempt,
+    body: Bytes,
+) -> Result<Response<Body>, Head> {
     let (up, mu) = served;
     let now_ms = clock::now_ms();
     // The slot names the group whose cache the router expects; the conversation its key there.
@@ -201,13 +208,9 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
     let id = match choice {
         Choice::Key(id) => id,
         Choice::Busy => {
-            app.counters.refused();
-            return head(&Head::busy(asked(up.entry.provider, mu, attempt.envelope.slot, now_ms)));
+            return Err(Head::busy(asked(up.entry.provider, mu, attempt.envelope.slot, now_ms)));
         }
-        Choice::NoLiveKey => {
-            app.counters.refused();
-            return head(&Head::NoKey { provider: up.entry.provider });
-        }
+        Choice::NoLiveKey => return Err(Head::NoKey { provider: up.entry.provider }),
     };
     // From here every way out gives the key back, a dropped future included.
     let mut reservation =
@@ -216,11 +219,11 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
         // Cannot happen: the pool chooses among exactly the keys held (`Upstream::new`).
         debug_assert!(false, "a chosen key is one of the keys held");
         reservation.end(Ending::NotCalled, Report::default());
-        return head(&Head::NoKey { provider: up.entry.provider });
+        return Err(Head::NoKey { provider: up.entry.provider });
     };
     let wait = with_prefill(crate::egress::HEADERS_TIMEOUT, mu.model(), &attempt);
     reservation.dispatched();
-    match app.egress.send(&up.url, key, body, wait).await {
+    Ok(match app.egress.send(&up.url, key, body, wait).await {
         Err(error) => {
             let timed_out = matches!(error, crate::egress::EgressError::Timeout);
             reservation.end(Ending::Unreachable { timed_out }, Report::default());
@@ -235,7 +238,7 @@ async fn call(app: &Arc<App>, served: Served<'_>, attempt: Attempt, body: Bytes)
             tokio::spawn(pump(reservation, attempt, (response, headers_at), tx));
             sse(body)
         }
-    }
+    })
 }
 
 /// The provider answered with an error status before any answer byte. The refusal is kept before
@@ -443,6 +446,10 @@ mod tests {
         response
     }
 
+    fn refusals(app: &App) -> u64 {
+        app.counters.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The status and body the proxy answered an attempt with.
     async fn answered(response: h2::client::ResponseFuture) -> (u16, String) {
         let (parts, mut body) = response.await.unwrap().into_parts();
@@ -459,12 +466,14 @@ mod tests {
     async fn an_unfinished_upload_is_retried_not_the_customers_fault() {
         use crate::upload::{Stop, Unread};
         use sn46_hop::head::UploadEnd;
-        let response = upload(app(Lines::default()), Duration::from_millis(10), None).await;
+        let app = app(Lines::default());
+        let response = upload(app.clone(), Duration::from_millis(10), None).await;
         let (status, body) = answered(response).await;
         assert_eq!(
             (status, body.as_str()),
             (408, r#"{"head":"upload_unfinished","why":"deadline"}"#)
         );
+        assert_eq!(refusals(&app), 1, "a refusal like any other in the heartbeat");
         let deadline = Head::UploadUnfinished { why: UploadEnd::Deadline };
         assert_eq!(Head::from_response(status, body.as_bytes()), Ok(deadline));
         // A reset and a protocol error end the stream under the answer: read where it is made.
@@ -568,9 +577,10 @@ mod tests {
     async fn a_proxy_with_no_room_for_a_body_is_full_and_names_no_group() {
         let app = app(Lines::default());
         let all = app.budget.take(usize::MAX, Duration::from_secs(1)).await.unwrap();
-        let response = upload(app, Duration::from_millis(10), None).await;
+        let response = upload(app.clone(), Duration::from_millis(10), None).await;
         let (status, body) = answered(response).await;
         assert_eq!((status, body.as_str()), (429, r#"{"head":"full","group":null}"#));
+        assert_eq!(refusals(&app), 1, "counted once");
         assert_eq!(Head::from_response(status, body.as_bytes()), Ok(Head::Full { group: None }));
         drop(all);
     }
