@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use sn46_types::ids::UnixSecs;
-use sn46_types::release::{Component, ReleaseRecord, SignedRelease, Want};
+use sn46_types::release::{Component, Due, ReleaseRecord, SignedRelease, Want};
 use sn46_types::snapshot::Snapshot;
 use sn46_types::trust::PublicKey;
 
@@ -126,27 +126,14 @@ pub fn remember_revoked(
 ) -> Vec<u32> {
     let want = Want { component: Component::Proxy, dev, root };
     let mut out = memory.revoked.clone();
-    for r in records {
-        let v = r.record.version();
-        if want.is_revoked(records, v, sn46_hop::crypto::ed25519_valid) && !out.contains(&v) {
+    for v in want.verified(records, sn46_hop::crypto::ed25519_valid).revoked() {
+        if !out.contains(&v) {
             out.push(v);
         }
     }
     let excess = out.len().saturating_sub(REVOKED_MAX);
     out.drain(..excess);
     out
-}
-
-/// `records` with releases of a remembered revoked version left out.
-pub fn without_revoked(records: &[SignedRelease], revoked: &[u32]) -> Vec<SignedRelease> {
-    records
-        .iter()
-        .filter(|r| {
-            r.record.kind() != sn46_types::release::ReleaseKind::Release
-                || !revoked.contains(&r.record.version())
-        })
-        .cloned()
-        .collect()
 }
 
 /// The pure decision: `running` is the version the CVM runs (0 when unknown) and `revoked` the
@@ -159,18 +146,16 @@ pub fn decide(
     now: UnixSecs,
 ) -> Step {
     debug_assert!(want.component == Component::Proxy);
-    let dev = want.dev;
-    let records = without_revoked(records, revoked);
-    let records = records.as_slice();
-    let verify = sn46_hop::crypto::ed25519_valid;
-    let Some(chosen) = want.choose(records, now, verify) else {
+    let verified = want.verified(records, sn46_hop::crypto::ed25519_valid);
+    let due = Due::At { now, delay_secs: 0 };
+    let Some(chosen) = verified.newest(due, |version| !revoked.contains(&version)) else {
         return Step::Nothing;
     };
-    debug_assert!(chosen.component() == Component::Proxy && chosen.dev() == dev);
+    debug_assert!(chosen.component() == Component::Proxy && chosen.dev() == want.dev);
     if chosen.version() > running {
         return Step::Deploy { release: chosen.clone(), why: "newer" };
     }
-    let running_revoked = revoked.contains(&running) || want.is_revoked(records, running, verify);
+    let running_revoked = revoked.contains(&running) || verified.revoked().any(|v| v == running);
     if running > 0 && running_revoked && chosen.version() != running {
         return Step::Deploy { release: chosen.clone(), why: "revoked" };
     }
