@@ -175,7 +175,7 @@ async fn arrive(
         Ok(body) => Ok((share, body)),
         Err(unread) => {
             app.log(&unread.event(Claimed::from_headers(headers), started.elapsed()));
-            Err(Head::TooLarge { limit: u64::try_from(max).unwrap_or(u64::MAX) })
+            Err(unread.head(max))
         }
     }
 }
@@ -397,7 +397,11 @@ mod tests {
 
     /// The proxy's attempt route behind an in-process HTTP/2 connection; a router side that sends
     /// the envelope header and 1,000 body bytes, waits `pause`, then resets with `reset` (or not).
-    async fn upload(app: Arc<App>, pause: Duration, reset: Option<h2::Reason>) {
+    async fn upload(
+        app: Arc<App>,
+        pause: Duration,
+        reset: Option<h2::Reason>,
+    ) -> h2::client::ResponseFuture {
         let (client, server) = tokio::io::duplex(1 << 20);
         let service = hyper::service::service_fn(move |request: Request<Incoming>| {
             let app = app.clone();
@@ -415,7 +419,7 @@ mod tests {
             .header(sn46_hop::http::ENVELOPE_HEADER, envelope_hex())
             .body(())
             .unwrap();
-        let (_response, mut stream) = sender.send_request(request, false).unwrap();
+        let (response, mut stream) = sender.send_request(request, false).unwrap();
         stream.send_data(Bytes::from(vec![b' '; 1_000]), false).unwrap();
         tokio::time::sleep(pause).await;
         if let Some(reason) = reset {
@@ -423,6 +427,67 @@ mod tests {
         }
         // The stream stays open (unless reset) while the test reads the log.
         std::mem::forget(stream);
+        response
+    }
+
+    /// The status and body the proxy answered an attempt with.
+    async fn answered(response: h2::client::ResponseFuture) -> (u16, String) {
+        let (parts, mut body) = response.await.unwrap().into_parts();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.data().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        (parts.status.as_u16(), String::from_utf8(bytes).unwrap())
+    }
+
+    /// Issue 04: an upload cut at the deadline was answered `too_large`, which the router gave
+    /// the customer as a 413 with no retry.
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_upload_is_retried_not_the_customers_fault() {
+        use crate::upload::{Stop, Unread};
+        use sn46_hop::head::UploadEnd;
+        let response = upload(app(Lines::default()), Duration::from_millis(10), None).await;
+        let (status, body) = answered(response).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (408, r#"{"head":"upload_unfinished","why":"deadline"}"#)
+        );
+        let deadline = Head::UploadUnfinished { why: UploadEnd::Deadline };
+        assert_eq!(Head::from_response(status, body.as_bytes()), Ok(deadline));
+        // A reset and a protocol error end the stream under the answer: read where it is made.
+        let most = sn46_types::request::BODY_BYTES_MAX;
+        let head = |stop, max| Unread { stop, bytes: 1_000 }.head(max);
+        for (stop, why) in [
+            (Stop::Deadline, UploadEnd::Deadline),
+            (Stop::Cancelled, UploadEnd::Reset),
+            (Stop::Reset, UploadEnd::Reset),
+            (Stop::ConnectionLost, UploadEnd::Reset),
+            (Stop::Protocol, UploadEnd::Protocol),
+        ] {
+            assert_eq!(head(stop, most), Head::UploadUnfinished { why }, "{stop:?}");
+            assert_eq!(head(stop, 2_000), Head::UploadUnfinished { why }, "{stop:?}");
+        }
+        // Too large only for more than any attempt may carry, not for more than was declared.
+        let limit = u64::try_from(most).unwrap();
+        assert_eq!(head(Stop::TooLarge, most), Head::TooLarge { limit });
+        let longer_than_declared = Head::UploadUnfinished { why: UploadEnd::Protocol };
+        assert_eq!(head(Stop::TooLarge, 2_000), longer_than_declared);
+    }
+
+    /// Issue 02 (deepen run): at one deadline for both ends the router's clock, started first,
+    /// always won, and the router never read this head. Ours now comes before `UPLOAD_MAX`.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_slower_than_the_proxys_deadline_is_answered_before_the_routers() {
+        let sent = tokio::time::Instant::now();
+        let response = upload(app(Lines::default()), Duration::from_millis(10), None).await;
+        let (status, body) = answered(response).await;
+        let took = sent.elapsed();
+        assert_eq!(
+            (status, body.as_str()),
+            (408, r#"{"head":"upload_unfinished","why":"deadline"}"#)
+        );
+        assert!(took < UPLOAD_MAX, "{took:?}");
+        assert!(UPLOAD_MAX - took >= UPLOAD_MARGIN - crate::budget::WAIT, "{took:?}");
     }
 
     /// A provider's error text reaches a head, and the log, only without the key that was sent.
@@ -455,7 +520,8 @@ mod tests {
     #[tokio::test]
     async fn a_router_cancelling_during_the_upload_is_logged_with_its_bytes_and_time() {
         let lines = Lines::default();
-        upload(app(lines.clone()), Duration::from_millis(150), Some(h2::Reason::CANCEL)).await;
+        let _answer =
+            upload(app(lines.clone()), Duration::from_millis(150), Some(h2::Reason::CANCEL)).await;
         let line = lines.wait_for("AttemptCancelled").await.unwrap();
         assert!(line.contains(&format!("{} stage=upload bytes=1000 elapsed_ms=", ids())), "{line}");
         let elapsed_ms: u32 = line.rsplit("elapsed_ms=").next().unwrap().parse().unwrap();
@@ -466,7 +532,7 @@ mod tests {
     async fn a_stream_reset_with_an_error_during_the_upload_is_a_failed_body_read() {
         let lines = Lines::default();
         let reset = Some(h2::Reason::INTERNAL_ERROR);
-        upload(app(lines.clone()), Duration::from_millis(10), reset).await;
+        let _answer = upload(app(lines.clone()), Duration::from_millis(10), reset).await;
         let line = lines.wait_for("BodyReadFailed").await.unwrap();
         assert!(line.contains(&format!("{} bytes=1000 elapsed_ms=", ids())), "{line}");
         assert!(line.ends_with(" why=stream_reset"), "{line}");
@@ -478,7 +544,7 @@ mod tests {
         let lines = Lines::default();
         let app = app(lines.clone());
         let all = app.budget.take(usize::MAX, Duration::from_secs(1)).await.unwrap();
-        upload(app, Duration::from_millis(200), Some(h2::Reason::CANCEL)).await;
+        let _answer = upload(app, Duration::from_millis(200), Some(h2::Reason::CANCEL)).await;
         let line = lines.wait_for("AttemptCancelled").await.unwrap();
         assert!(line.contains(&format!("{} stage=budget bytes=0 elapsed_ms=", ids())), "{line}");
         drop(all);
@@ -487,7 +553,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_upload_past_its_deadline_is_logged_with_what_had_come() {
         let lines = Lines::default();
-        upload(app(lines.clone()), Duration::from_millis(10), None).await;
+        let _answer = upload(app(lines.clone()), Duration::from_millis(10), None).await;
         tokio::time::sleep(UPLOAD_MAX + Duration::from_secs(1)).await;
         let line = lines.wait_for("UploadTimedOut").await.unwrap();
         assert!(line.contains(&format!("{} bytes=1000 elapsed_ms=", ids())), "{line}");
