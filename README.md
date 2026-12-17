@@ -30,7 +30,7 @@ phala auth login
 
 1. **Configure.** Use `compose.yml` exactly as installed: control accepts a proxy only when its
    compose is byte for byte the published one (it already pins the current proxy release,
-   `ghcr.io/subnet46/sn46-proxy@sha256:fb697e154d1181e443a597dbc3ee82c0994f5d7be5d70699fbe6406e071d41f0`).
+   `ghcr.io/subnet46/sn46-proxy@sha256:0cf82b55d427b009c11a2a0c90f012aa618092f338760c96b61ebcf89200fc11`).
    Next to it write `.env` with **every** line below, in this order; leave the value empty for a
    provider you do not use (several keys for one provider: comma-separated):
    ```sh
