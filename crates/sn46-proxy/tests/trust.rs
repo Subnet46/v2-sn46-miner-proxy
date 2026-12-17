@@ -130,7 +130,8 @@ fn an_envelope_passes_once_and_every_listed_fault_is_refused() {
 /// `CLOCK_SKEW_SECS` behind the router's still takes it.
 #[test]
 fn an_envelope_lives_60_s_and_a_clock_a_little_behind_still_takes_it() {
-    use sn46_proxy::trust::{CLOCK_SKEW_SECS, ENVELOPE_LIFE_SECS};
+    use sn46_hop::limits::ENVELOPE_SECS;
+    use sn46_proxy::trust::CLOCK_SKEW_SECS;
     let kit = kit();
     let chain = (kit.issuer, kit.router);
     // A fresh acceptor each time: its replay cache's clock never runs back.
@@ -144,11 +145,10 @@ fn an_envelope_lives_60_s_and_a_clock_a_little_behind_still_takes_it() {
         let headers = headers(&kit, &envelope);
         admit(&shards, Some(&chain), &headers, BODY, UnixSecs::new(now)).map(|_| ())
     };
-    assert_eq!(ENVELOPE_LIFE_SECS, 60);
     let read_for_45_s = NOW.get() + 45;
-    assert_eq!(admit_at(ENVELOPE_LIFE_SECS, read_for_45_s), Ok(()), "a 45 s upload is in time");
-    assert_eq!(admit_at(ENVELOPE_LIFE_SECS, NOW.get() + 60), Err(Refusal::Expired));
-    let router_ahead = ENVELOPE_LIFE_SECS + CLOCK_SKEW_SECS;
+    assert_eq!(admit_at(ENVELOPE_SECS, read_for_45_s), Ok(()), "a 45 s upload is in time");
+    assert_eq!(admit_at(ENVELOPE_SECS, NOW.get() + 60), Err(Refusal::Expired));
+    let router_ahead = ENVELOPE_SECS + CLOCK_SKEW_SECS;
     assert_eq!(admit_at(router_ahead, NOW.get()), Ok(()), "a proxy clock 10 s behind");
     assert_eq!(admit_at(router_ahead + 1, NOW.get()), Err(Refusal::TooFarAhead));
 }

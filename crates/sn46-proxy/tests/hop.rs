@@ -7,10 +7,11 @@ mod common;
 use std::time::Duration;
 
 use sn46_groups::KeyId;
-use sn46_hop::format::{CompletionStatus, EnvelopeWord, Refused};
-use sn46_hop::http::{ATTEST_DOMAIN, ProviderFault, hex, report_data};
+use sn46_hop::format::{CompletionStatus, EnvelopeWord};
+use sn46_hop::head::{Head, ProxyWhy};
+use sn46_hop::http::{ATTEST_DOMAIN, hex, report_data};
 use sn46_hop::kit::{House, KIT_ROUTER, Kit, Seeds, sample_os};
-use sn46_proxy::devclient::{Client, read_hop};
+use sn46_proxy::devclient::{Answer, Client, read_hop};
 use sn46_proxy::upstream::group_id;
 use sn46_types::attest::{Envelope, EnvelopeError, Route};
 use sn46_types::ids::{
@@ -96,9 +97,10 @@ async fn ready(stack: &Stack) -> Client {
     client
 }
 
-fn word(body: &[u8]) -> EnvelopeWord {
-    match Refused::from_body(body).unwrap() {
-        Refused::Envelope { error } => error,
+/// The envelope refusal `answer` is, read as a router reads it: by its status and its body.
+fn word(answer: &Answer) -> EnvelopeWord {
+    match Head::from_response(answer.status, &answer.body).unwrap() {
+        Head::Envelope { error } => error,
         other => panic!("not an envelope refusal: {other:?}"),
     }
 }
@@ -146,17 +148,17 @@ async fn replays_strangers_and_expired_envelopes_are_refused() {
     let good = envelope(me, 10, true, BODY);
     assert_eq!(client.attempt(key, &good, BODY).await.unwrap().status, 200);
     let again = client.attempt(key, &good, BODY).await.unwrap();
-    assert_eq!((again.status, word(&again.body)), (403, is(EnvelopeError::Replay)));
+    assert_eq!((again.status, word(&again)), (403, is(EnvelopeError::Replay)));
     let elsewhere =
         Envelope { destination: ProxyIdentity([9; 32]), ..envelope(me, 11, true, BODY) };
     assert_eq!(
-        word(&client.attempt(key, &elsewhere, BODY).await.unwrap().body),
+        word(&client.attempt(key, &elsewhere, BODY).await.unwrap()),
         is(EnvelopeError::Destination)
     );
     let expired =
         Envelope { expires_at: UnixSecs::new(now().get() - 1), ..envelope(me, 12, true, BODY) };
     assert_eq!(
-        word(&client.attempt(key, &expired, BODY).await.unwrap().body),
+        word(&client.attempt(key, &expired, BODY).await.unwrap()),
         is(EnvelopeError::Expired)
     );
     let other_hotkey = Envelope {
@@ -164,12 +166,12 @@ async fn replays_strangers_and_expired_envelopes_are_refused() {
         ..envelope(me, 13, true, BODY)
     };
     assert_eq!(
-        word(&client.attempt(key, &other_hotkey, BODY).await.unwrap().body),
+        word(&client.attempt(key, &other_hotkey, BODY).await.unwrap()),
         is(EnvelopeError::Payee)
     );
     let stranger = sn46_hop::crypto::SigningKey::from_seed(&[42; 32]).unwrap();
     let forged = client.attempt(&stranger, &envelope(me, 14, true, BODY), BODY).await.unwrap();
-    assert_eq!(word(&forged.body), is(EnvelopeError::Signature));
+    assert_eq!(word(&forged), is(EnvelopeError::Signature));
 }
 
 #[tokio::test]
@@ -186,7 +188,7 @@ async fn a_revoked_delegation_is_refused_on_the_next_envelope_of_an_open_connect
     kit.revocations = SignedRevocations { signature: kit.issuer_key.sign(&list.to_bytes()), list };
     assert_eq!(client.snapshot(snapshot(&kit, 2)).await.unwrap(), 204);
     let after = client.attempt(&kit.router_key, &envelope(me, 21, true, BODY), BODY).await.unwrap();
-    assert_eq!(word(&after.body), is(EnvelopeError::Delegation));
+    assert_eq!(word(&after), is(EnvelopeError::Delegation));
 }
 
 #[tokio::test]
@@ -208,7 +210,7 @@ async fn an_expired_delegation_is_refused_on_an_open_connection() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let late =
         client.attempt(&stack.kit.router_key, &envelope(me, 31, true, BODY), BODY).await.unwrap();
-    assert_eq!(word(&late.body), is(EnvelopeError::Delegation));
+    assert_eq!(word(&late), is(EnvelopeError::Delegation));
 }
 
 #[tokio::test]
@@ -218,20 +220,51 @@ async fn too_large_no_key_and_provider_faults_are_typed() {
     let me = ProxyIdentity(client.peer_spki);
     let key = &stack.kit.router_key;
     let fault = client.attempt(key, &envelope(me, 40, true, BODY), BODY).await.unwrap();
-    assert_eq!(fault.status, 502);
-    assert_eq!(ProviderFault::from_body(&fault.body).unwrap().status, 500);
+    let fault = Head::from_response(fault.status, &fault.body);
+    assert!(matches!(fault, Ok(Head::Provider { status: 500, .. })), "{fault:?}");
     let head = br#"{"model":"deepseek-v4.1-flash-1017","messages":[],"pad":""#;
     let big = [head.as_slice(), &vec![b'a'; 5_000_000], b"\"}"].concat();
     let too_large = client.attempt(key, &envelope(me, 41, true, &big), &big).await.unwrap();
-    assert_eq!(too_large.status, 413);
-    assert!(matches!(Refused::from_body(&too_large.body).unwrap(), Refused::TooLarge { .. }));
+    let limit = sn46_providers::entry(Provider::Fake).unwrap().body_bytes_max;
+    assert_eq!(
+        Head::from_response(too_large.status, &too_large.body),
+        Ok(Head::TooLarge { limit: u64::from(limit) })
+    );
     let deepinfra = SlotNo::new(group_id(Provider::DeepInfra, KeyId::new(0).unwrap())).unwrap();
     let elsewhere = Envelope { slot: deepinfra, ..envelope(me, 42, true, BODY) };
     let no_key = client.attempt(key, &elsewhere, BODY).await.unwrap();
     assert_eq!(
-        Refused::from_body(&no_key.body).unwrap(),
-        Refused::NoKey { provider: Provider::DeepInfra }
+        Head::from_response(no_key.status, &no_key.body),
+        Ok(Head::NoKey { provider: Provider::DeepInfra })
     );
+}
+
+/// A body the router signed and the proxy cannot read as a chat request was answered as a
+/// provider's 400, which the router gave the customer as an invalid parameter.
+#[tokio::test]
+async fn a_proxys_own_refusal_is_never_the_customers_parameter() {
+    let stack = stack(&[], kit_at(now()));
+    let mut client = ready(&stack).await;
+    let me = ProxyIdentity(client.peer_spki);
+    let key = &stack.kit.router_key;
+    let unreadable = Ok(Head::ProxyFault { why: ProxyWhy::RequestUnreadable });
+    // The boot probes run beside the listener: once per model (one key), then nothing more.
+    let probes = sn46_providers::entry(Provider::Fake).unwrap().models.len() as u64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while common::requests(&stack._fake) < probes {
+        assert!(std::time::Instant::now() < deadline, "the boot probes did not all ask");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = common::requests(&stack._fake);
+    assert_eq!(before, probes, "only the probes have asked");
+    let not_an_object: &[u8] = b"[]";
+    let two_choices: &[u8] = br#"{"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","n":2}"#;
+    for (request, body) in [(50, not_an_object), (51, two_choices)] {
+        let answer = client.attempt(key, &envelope(me, request, true, body), body).await.unwrap();
+        assert_eq!(answer.status, 500, "{:?}", answer.body);
+        assert_eq!(Head::from_response(answer.status, &answer.body), unreadable);
+    }
+    assert_eq!(common::requests(&stack._fake), before, "no provider was called");
 }
 
 #[tokio::test]
@@ -296,7 +329,7 @@ async fn a_restarted_proxy_refuses_the_old_identity_and_serves_a_re_attested_cli
     assert_ne!(new, old, "a new boot key");
     let stale =
         fresh.attempt(&stack.kit.router_key, &envelope(old, 51, true, BODY), BODY).await.unwrap();
-    assert_eq!(word(&stale.body), is(EnvelopeError::Destination));
+    assert_eq!(word(&stale), is(EnvelopeError::Destination));
     let ok =
         fresh.attempt(&stack.kit.router_key, &envelope(new, 52, true, BODY), BODY).await.unwrap();
     assert_eq!(ok.status, 200);
@@ -377,7 +410,7 @@ async fn a_newer_snapshot_without_this_proxy_stops_its_envelopes() {
     };
     assert_eq!(client.snapshot(signed.to_bytes()).await.unwrap(), 204);
     let after = client.attempt(key, &envelope(me, 81, true, BODY), BODY).await.unwrap();
-    assert_eq!(word(&after.body), is(EnvelopeError::Payee), "fail closed");
+    assert_eq!(word(&after), is(EnvelopeError::Payee), "fail closed");
 }
 
 /// A stack whose snapshot carries a card per model (rate version = model code).
@@ -438,12 +471,12 @@ async fn a_rate_naming_another_model_or_no_card_is_refused_before_any_provider_c
     // The body asks for Kimi, the router signed DeepSeek's card.
     let crossed = for_model(me, 92, Model::DeepSeekV41Flash, KIMI);
     let refused = client.attempt(key, &crossed, KIMI).await.unwrap();
-    assert_eq!((refused.status, word(&refused.body)), (403, is(EnvelopeError::Malformed)));
+    assert_eq!((refused.status, word(&refused)), (403, is(EnvelopeError::Malformed)));
     assert!(stack.proxy.logged("EnvelopeRefused").unwrap().ends_with("why=model_mismatch"));
     let mut unknown = for_model(me, 93, Model::KimiK31Pro, KIMI);
     unknown.billing.rate = RateVersion::new(99);
     let refused = client.attempt(key, &unknown, KIMI).await.unwrap();
-    assert_eq!((refused.status, word(&refused.body)), (403, is(EnvelopeError::Malformed)));
+    assert_eq!((refused.status, word(&refused)), (403, is(EnvelopeError::Malformed)));
     assert_eq!(common::requests(&stack._fake), before, "no provider call");
     // The same body under its own card is served.
     let ok = client.attempt(key, &for_model(me, 94, Model::KimiK31Pro, KIMI), KIMI).await.unwrap();

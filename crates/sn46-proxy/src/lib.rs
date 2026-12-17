@@ -11,6 +11,7 @@
 
 pub mod admit;
 pub mod app;
+pub mod attempt;
 pub mod balance;
 pub mod budget;
 pub mod channel;
@@ -21,6 +22,8 @@ pub mod config;
 pub mod devclient;
 pub mod dstack;
 pub mod egress;
+pub mod ending;
+pub mod judge;
 pub mod memory;
 pub mod model;
 pub mod probe;

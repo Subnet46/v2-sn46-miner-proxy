@@ -120,3 +120,30 @@ impl App {
         }
     }
 }
+
+/// A proxy for in-process tests: a fresh boot key, the given providers, its log written to `out`.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests (STYLE.md)")]
+pub fn for_tests(
+    out: impl std::io::Write + Send + 'static,
+    upstreams: Vec<Upstream>,
+) -> std::sync::Arc<App> {
+    let (log, _writer) = Logger::start(out, sn46_log::Level::Info, 64).unwrap();
+    let key = crate::tls::boot_key().unwrap();
+    std::sync::Arc::new(App {
+        identity: key.identity,
+        hotkey: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".parse().unwrap(),
+        boot_id: 1,
+        dstack: Dstack::new("/nonexistent"),
+        log,
+        root: [1; 32],
+        acceptor: crate::trust::acceptor(key.identity, [1; 32]).unwrap(),
+        snapshot_version: Mutex::new(0),
+        rates: Mutex::default(),
+        budget: crate::budget::Budget::new(crate::budget::TOTAL_KIB),
+        upstreams,
+        egress: Egress::new().unwrap(),
+        recall: Mutex::new(Recall::new(16).unwrap()),
+        counters: Counters::default(),
+    })
+}

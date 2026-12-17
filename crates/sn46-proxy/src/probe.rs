@@ -13,6 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use sn46_groups::KeyId;
+use sn46_hop::head::Meaning;
 use sn46_log::Detail;
 use sn46_log::events::ProxyEvent;
 use sn46_types::request::OutputLimit;
@@ -115,23 +116,22 @@ fn probe_body(mu: &ModelUpstream) -> Option<Bytes> {
 }
 
 /// A status by which a provider says it does not serve the request: a client error, but not a
-/// refused key (401-403: dead for every model, the pool learns), a timeout (408) or a busy
-/// account (429).
+/// refused key or an unpaid account (401-403: dead for every model, the pool learns), a timeout
+/// (408) or a busy account (429).
 pub const fn cannot_serve(status: u16) -> bool {
-    matches!(status, 400..=499) && !matches!(status, 401..=403 | 408 | 429)
+    matches!(Meaning::of(status), Meaning::Request(_))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The status table this module held before `Meaning` (Part H).
     #[test]
-    fn only_a_client_error_about_the_request_leaves_a_model_out() {
-        for status in [400, 404, 413, 422] {
-            assert!(cannot_serve(status), "{status}");
-        }
-        for status in [200, 401, 402, 403, 408, 429, 500, 503] {
-            assert!(!cannot_serve(status), "{status}");
+    fn every_status_leaves_a_model_out_or_not_as_before_meaning() {
+        for status in 0..=599 {
+            let before = matches!(status, 400..=499) && !matches!(status, 401..=403 | 408 | 429);
+            assert_eq!(cannot_serve(status), before, "{status}");
         }
     }
 }
