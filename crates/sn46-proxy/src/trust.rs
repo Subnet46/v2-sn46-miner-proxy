@@ -5,6 +5,7 @@
 
 use sn46_hop::accept::{Acceptor, AcceptorShards};
 use sn46_hop::crypto::{ed25519_valid, random_32};
+use sn46_hop::limits::ENVELOPE_SECS;
 use sn46_hop::replay::{ReplayCache, ReplayConfig};
 use sn46_hop::signed::{OpenError, SignedSnapshot, Trust};
 use sn46_types::ids::{Hotkey, Payee, ProxyIdentity, UnixSecs};
@@ -20,15 +21,12 @@ pub const SHARDS: usize = 16;
 /// The replay cache's whole memory (P0 §1: peak rate × lifetime × 24 bytes; 64 MiB carries about
 /// 39,000 envelopes a second at the 70 s [`LIFETIME_MAX_SECS`] with the cache's load limit).
 pub const REPLAY_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
-/// How long a router's envelope is valid: P0 §1's longest, 60 s (Niki, 1 Dec, issue 06), so
-/// concurrent 12 MiB bodies over Phala's hop can upload and still be admitted.
-pub const ENVELOPE_LIFE_SECS: u32 = 60;
 /// How far this enclave's clock may run behind the router's. A router signs `expires_at` as its
-/// now plus [`ENVELOPE_LIFE_SECS`]; without an allowance a proxy one second behind would refuse
+/// now plus [`ENVELOPE_SECS`]; without an allowance a proxy one second behind would refuse
 /// every envelope as too far ahead.
 pub const CLOCK_SKEW_SECS: u32 = 10;
 /// The longest lifetime accepted, as seen on this clock: P0 §1's 60 s plus the skew allowance.
-pub const LIFETIME_MAX_SECS: u32 = ENVELOPE_LIFE_SECS + CLOCK_SKEW_SECS;
+pub const LIFETIME_MAX_SECS: u32 = ENVELOPE_SECS + CLOCK_SKEW_SECS;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TrustError {

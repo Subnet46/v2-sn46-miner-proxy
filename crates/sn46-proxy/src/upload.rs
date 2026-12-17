@@ -1,6 +1,8 @@
 //! An attempt's body, read within the upload deadline, and the line the proxy logs when the read
 //! does not finish (issue 07): the deadline passed, the read failed, or the router cancelled the
-//! attempt. The router sees only that its stream ended; these lines say what the proxy saw.
+//! attempt. A router that still listens is told the upload did not finish, and why
+//! ([`Unread::head`]); one that reset its stream sees only that it ended. These lines say what
+//! the proxy saw.
 
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,11 +11,14 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::HeaderMap;
+use sn46_hop::head::{Head, UploadEnd};
 use sn46_hop::http::ENVELOPE_HEADER;
 use sn46_log::Opt;
 use sn46_log::events::ProxyEvent;
 use sn46_types::attest::{ENVELOPE_LEN, Envelope};
 use sn46_types::ids::{AttemptNo, RequestId, SlotNo};
+
+use crate::ending::Stage;
 
 /// The deepest error chain walked to find what ended a read (hyper wraps h2's error once).
 pub const CAUSES_MAX: usize = 8;
@@ -84,22 +89,37 @@ impl Claimed {
         }
     }
 
-    /// The router cancelled the attempt at `stage` (`budget`, `upload`, `provider` or `answer`).
-    pub fn cancelled(self, stage: &'static str, bytes: u64, elapsed: Duration) -> ProxyEvent {
-        debug_assert!(matches!(stage, "budget" | "upload" | "provider" | "answer"));
+    /// The router cancelled the attempt at `stage`.
+    pub fn cancelled(self, stage: Stage, bytes: u64, elapsed: Duration) -> ProxyEvent {
         let Self { rid, attempt, slot } = self;
+        let stage = stage.as_str();
         ProxyEvent::AttemptCancelled { rid, attempt, slot, stage, bytes, elapsed_ms: ms(elapsed) }
     }
 }
 
 impl Unread {
+    /// The head for this read, which was to take at most `max` bytes. Too large only when more
+    /// arrived than any attempt may carry; a body that did not arrive whole, or was longer than
+    /// it declared, is an unfinished upload, never the customer's payload (issue 04).
+    pub fn head(self, max: usize) -> Head {
+        let why = match self.stop {
+            Stop::TooLarge if max >= sn46_types::request::BODY_BYTES_MAX => {
+                return Head::TooLarge { limit: u64::try_from(max).unwrap_or(u64::MAX) };
+            }
+            Stop::Deadline => UploadEnd::Deadline,
+            Stop::Cancelled | Stop::Reset | Stop::ConnectionLost => UploadEnd::Reset,
+            Stop::TooLarge | Stop::Protocol => UploadEnd::Protocol,
+        };
+        Head::UploadUnfinished { why }
+    }
+
     /// The line for this read: `elapsed` is the time since the request arrived.
     pub fn event(self, ids: Claimed, elapsed: Duration) -> ProxyEvent {
         let Claimed { rid, attempt, slot } = ids;
         let (bytes, elapsed_ms) = (self.bytes, ms(elapsed));
         match self.stop {
             Stop::Deadline => ProxyEvent::UploadTimedOut { rid, attempt, slot, bytes, elapsed_ms },
-            Stop::Cancelled => ids.cancelled("upload", bytes, elapsed),
+            Stop::Cancelled => ids.cancelled(Stage::Upload, bytes, elapsed),
             stop => {
                 let why = stop.word();
                 ProxyEvent::BodyReadFailed { rid, attempt, slot, bytes, elapsed_ms, why }
@@ -117,7 +137,7 @@ pub struct Watch<'a> {
     app: &'a crate::app::App,
     headers: &'a HeaderMap,
     started: Instant,
-    stage: &'static str,
+    stage: Stage,
     bytes: AtomicU64,
     open: bool,
 }
@@ -125,13 +145,13 @@ pub struct Watch<'a> {
 impl<'a> Watch<'a> {
     /// Watching from arrival, waiting for the budget.
     pub const fn new(app: &'a crate::app::App, headers: &'a HeaderMap, started: Instant) -> Self {
-        Self { app, headers, started, stage: "budget", bytes: AtomicU64::new(0), open: true }
+        Self { app, headers, started, stage: Stage::Budget, bytes: AtomicU64::new(0), open: true }
     }
 
     /// The share was taken: the body is being read.
     pub fn reading(&mut self) {
         debug_assert!(self.open);
-        self.stage = "upload";
+        self.stage = Stage::Upload;
     }
 
     /// Where the read reports its bytes.

@@ -13,6 +13,7 @@ use sn46_hop::http::{
     PATH_ATTESTATION, PATH_CHAT, PATH_COMPLETIONS, PATH_DELEGATION, PATH_SNAPSHOT, PATH_STATE,
     chain_from_bytes, hex, report_data, unhex,
 };
+use sn46_hop::limits::{UPLOAD_CONNECTION_WINDOW, UPLOAD_MAX, UPLOAD_STREAM_WINDOW};
 use sn46_log::events::ProxyEvent;
 use tokio::net::TcpSocket;
 use tokio_rustls::TlsAcceptor;
@@ -32,15 +33,9 @@ pub const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The largest body other than an attempt's: chains, snapshots, queries.
 pub const SMALL_BODY_BYTES_MAX: usize = 1 << 20;
-/// What one stream may send before the proxy reads it (issue 06): the largest whitelisted
-/// provider's body limit (13.5 MiB, `PLAN.md`) and its headers' margin, so an upload never waits
-/// on a window update. hyper's default (1 MiB) let one connection carry at most 1 MiB per round
-/// trip: about 6 MB/s over Phala's 166 ms hop, shared by every upload on it.
-pub const STREAM_WINDOW: u32 = 14 * 1024 * 1024;
-/// What one connection may send before the proxy reads it: a 13.5 MiB body and a second upload's
-/// start; 16 MiB per round trip is about 100 MB/s at 166 ms.
-pub const CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
-/// Connections served with [`CONNECTION_WINDOW`] at once. Bytes a peer sends inside the window
+/// Connections served with the hop's upload windows ([`UPLOAD_CONNECTION_WINDOW`]) at once.
+/// hyper's default (1 MiB) let one connection carry at most 1 MiB per round trip: about 6 MB/s
+/// over Phala's 166 ms hop, shared by every upload on it. Bytes a peer sends inside the window
 /// sit in hyper's buffers until read, before any envelope is checked, so these connections may
 /// hold at most `16 × 16 MiB` (the attempt bodies' own budget, `budget::TOTAL_KIB`, again).
 /// Past them a connection gets hyper's 1 MiB windows: slower, never refused (a router's
@@ -107,15 +102,15 @@ async fn serve_connection(
     let _ = http2(wide).serve_connection(TokioIo::new(stream), service).await;
 }
 
-/// The HTTP/2 settings of one connection: [`STREAM_WINDOW`] and [`CONNECTION_WINDOW`] when it
+/// The HTTP/2 settings of one connection: the hop's upload windows when it
 /// holds one of the [`WIDE_CONNECTIONS_MAX`] places, hyper's 1 MiB windows otherwise.
 pub fn http2(wide: bool) -> hyper::server::conn::http2::Builder<TokioExecutor> {
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     builder.max_concurrent_streams(STREAMS_MAX);
     if wide {
         builder
-            .initial_stream_window_size(STREAM_WINDOW)
-            .initial_connection_window_size(CONNECTION_WINDOW)
+            .initial_stream_window_size(UPLOAD_STREAM_WINDOW)
+            .initial_connection_window_size(UPLOAD_CONNECTION_WINDOW)
             .adaptive_window(false);
     }
     builder
@@ -167,19 +162,14 @@ pub fn json(status_code: StatusCode, body: Vec<u8>) -> Response<Body> {
     response
 }
 
-/// How long a peer may take to send a whole body: a stalled upload gives back what it holds
-/// (Codex pass 2). The envelope's life: the envelope is checked once the body is read, and one
-/// read longer than that would be refused as expired anyway.
-pub const UPLOAD_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(crate::trust::ENVELOPE_LIFE_SECS as u64);
-
-/// The whole body, at most `max` bytes, within [`UPLOAD_DEADLINE`].
+/// The whole body, at most `max` bytes, within [`UPLOAD_MAX`]: a stalled upload gives back what
+/// it holds (Codex pass 2).
 pub async fn read_body<B>(body: B, max: usize) -> Option<Bytes>
 where
     B: hyper::body::Body,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    read_within(body, max, UPLOAD_DEADLINE).await
+    read_within(body, max, UPLOAD_MAX).await
 }
 
 /// The whole body, at most `max` bytes, within `deadline`; `None` past either.
@@ -353,22 +343,12 @@ mod tests {
     }
 
     #[test]
-    fn the_upload_deadline_is_the_envelope_life() {
-        let life = u64::from(crate::trust::ENVELOPE_LIFE_SECS);
-        assert_eq!(UPLOAD_DEADLINE, Duration::from_secs(life));
-        assert_eq!(life, 60, "P0 §1's longest (Niki, 1 Dec)");
-    }
-
-    #[test]
-    fn the_wide_windows_fit_a_whole_body_and_the_body_budget() {
-        let largest_body = 13 * 1024 * 1024 + 512 * 1024;
-        assert!(STREAM_WINDOW >= largest_body, "a 13.5 MiB body never waits on the window");
-        assert!(STREAM_WINDOW <= CONNECTION_WINDOW);
-        let windows = u64::from(CONNECTION_WINDOW) * WIDE_CONNECTIONS_MAX as u64;
+    fn the_wide_windows_fit_the_body_budget() {
+        let windows = u64::from(UPLOAD_CONNECTION_WINDOW) * WIDE_CONNECTIONS_MAX as u64;
         let budget = u64::from(crate::budget::TOTAL_KIB) * 1024;
         assert!(windows <= budget, "the wide connections hold at most the bodies' budget");
         // At Phala's 166 ms round trip one connection may carry about 100 MB/s, not 6.
-        let per_second = u64::from(CONNECTION_WINDOW) * 1000 / 166;
+        let per_second = u64::from(UPLOAD_CONNECTION_WINDOW) * 1000 / 166;
         assert!(per_second > 100_000_000);
     }
 
@@ -435,11 +415,11 @@ mod tests {
         let narrow = sent_unread(false, 1).await;
         assert!(narrow < 2 * MIB, "hyper's 1 MiB window and the client's buffer ({narrow})");
         let one = sent_unread(true, 1).await;
-        let window = STREAM_WINDOW as usize;
+        let window = UPLOAD_STREAM_WINDOW as usize;
         assert!(one >= window, "a whole stream window ({one})");
         assert!(one < window + MIB, "no more than the stream window and the buffer ({one})");
         let two = sent_unread(true, 2).await;
-        let window = CONNECTION_WINDOW as usize;
+        let window = UPLOAD_CONNECTION_WINDOW as usize;
         assert!(two >= window, "two streams fill the connection window ({two})");
         assert!(two < window + 2 * MIB, "and no more ({two})");
     }

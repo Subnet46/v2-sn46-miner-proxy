@@ -14,7 +14,7 @@ use sn46_types::ids::{Model, Provider};
 
 use crate::admit::{Presented, header, refused};
 use crate::app::App;
-use crate::chat::refusal;
+use crate::chat::head;
 use crate::server::{json, status};
 use crate::upstream::{ModelUpstream, Upstream, view_id};
 use crate::{Body, IMAGE_VERSION, clock};
@@ -133,10 +133,10 @@ pub fn completions(
         return status(StatusCode::BAD_REQUEST);
     };
     let Some(signature) = header::<64>(headers, SIGNATURE_HEADER) else {
-        return refusal(refused(sn46_hop::accept::Refusal::Signature));
+        return head(&refused(sn46_hop::accept::Refusal::Signature));
     };
     let Some((issuer, instance)) = chain else {
-        return refusal(refused(sn46_hop::accept::Refusal::Delegation(
+        return head(&refused(sn46_hop::accept::Refusal::Delegation(
             sn46_types::trust::DelegationError::Signature,
         )));
     };
@@ -147,7 +147,7 @@ pub fn completions(
         clock::now_secs(),
     ) {
         Ok(asked) => asked,
-        Err(reason) => return refusal(refused(reason)),
+        Err(reason) => return head(&refused(reason)),
     };
     let page = app.recall().page(asked.router, asked.since_ms, asked.after, clock::now_ms());
     match page.to_body() {

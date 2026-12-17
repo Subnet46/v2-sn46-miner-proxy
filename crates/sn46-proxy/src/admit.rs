@@ -1,11 +1,11 @@
 //! Whether an attempt may reach a provider: the envelope and its signature from the two headers,
 //! the chain this connection presented, the body's hash, then the acceptor (P0 §1). Every check
-//! runs on the whole body and before any provider call. A refusal is a typed body (P0 §2).
+//! runs on the whole body and before any provider call. A refusal is a typed head (P0 §2).
 
 use hyper::HeaderMap;
 use sn46_hop::accept::{AcceptorShards, Arrival, Refusal};
 use sn46_hop::crypto::{Ed25519, sha256};
-use sn46_hop::format::Refused;
+use sn46_hop::head::Head;
 use sn46_hop::http::{ENVELOPE_HEADER, SIGNATURE_HEADER, unhex};
 use sn46_types::attest::{ENVELOPE_LEN, Envelope, EnvelopeError};
 use sn46_types::ids::UnixSecs;
@@ -45,10 +45,10 @@ pub fn header<const N: usize>(headers: &HeaderMap, name: &str) -> Option<[u8; N]
     unhex::<N>(headers.get(name)?.as_bytes())
 }
 
-/// The refusal body for an envelope that did not pass.
-pub fn refused(refusal: Refusal) -> Refused {
+/// The head for an envelope that did not pass.
+pub fn refused(refusal: Refusal) -> Head {
     let error: EnvelopeError = refusal.as_envelope_error();
-    Refused::Envelope { error: error.into() }
+    Head::Envelope { error: error.into() }
 }
 
 /// A short, fixed word for the log: never anything from the request.
