@@ -4,7 +4,7 @@ Mining on SN46 means lending inference capacity: you hold API keys for the white
 and the subnet's router sends customers' OpenAI-compatible requests through them. The keys stay in
 `sn46-proxy`, which runs in an attested Phala enclave from a published image, so nobody, not even
 you, can read them out of it. `sn46-miner` is the CLI you run on your own machine to register the
-proxy, check its status and keep it up to date.
+proxy, check its status, keep it up to date and alert you when it needs attention.
 
 ## Install
 
@@ -76,6 +76,66 @@ phala auth login
 
 `sn46-miner deregister` takes the proxy out of rotation. `sn46-miner` with no arguments prints
 every command and flag, and the defaults.
+
+## Alerts
+
+`sn46-miner watch` tells you on your phone when your miner stops earning or is at risk. It asks
+SN46's control plane about your hotkey every 5 minutes and posts what needs your attention to an
+[ntfy](https://ntfy.sh) topic of yours. SN46 stores no contact data: the topic lives only on your
+machine and your phone.
+
+1. **Make a topic and subscribe to it.**
+   ```sh
+   sn46-miner watch --new-topic
+   ```
+   This prints a private topic URL, `https://ntfy.sh/sn46-<22 random characters>`, once, and
+   saves it to `~/.config/sn46-miner/ntfy.url` (mode 600; `$XDG_CONFIG_HOME` if set). Install the
+   ntfy app (Google Play, F-Droid or the App Store), tap **+** / **Subscribe to topic**, and enter
+   the topic name `sn46-...` on the default server `ntfy.sh`; or open the URL in a browser. Anyone
+   holding the URL can read your alerts: keep it private. Your own ntfy server works too: pass
+   `--ntfy https://ntfy.example.org/<topic>` or set `SN46_NTFY_URL`, and `SN46_NTFY_TOKEN` if the
+   topic needs an access token. Only https is accepted.
+2. **Check it.** `sn46-miner watch --hotkey <your hotkey ss58> --test` posts one test message.
+   `--hotkey` needs only your public address; `--wallet <hotkey file>` works too, as for `status`.
+3. **Run it under systemd** (it keeps its state in memory, so it runs continuously rather than
+   from cron), for example as a user unit in `~/.config/systemd/user/sn46-watch.service`:
+   ```ini
+   [Unit]
+   Description=SN46 miner alerts
+   After=network-online.target
+
+   [Service]
+   ExecStart=%h/.local/bin/sn46-miner watch --hotkey <your hotkey ss58>
+   # Only for your own ntfy server (and its access token, if the topic needs one):
+   # Environment=SN46_NTFY_URL=https://ntfy.example.org/<topic>
+   # Environment=SN46_NTFY_TOKEN=tk_...
+   Restart=always
+   RestartSec=30
+
+   [Install]
+   WantedBy=default.target
+   ```
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now sn46-watch
+   loginctl enable-linger "$USER"     # keep it running while you are logged out
+   journalctl --user -u sn46-watch -f # one line per message sent and per failed poll
+   ```
+
+What you get, each with what to do about it:
+
+| level | when | in the app |
+|---|---|---|
+| urgent | earning stopped: deregistered or not registered, proxy unreachable, attestation failing, left out of the snapshot, every key of a provider refused, a group closed for low credit | max priority |
+| warning | earning reduced or at risk: keys refused, provider credit low, a model excluded by the canary, SN46 control not answering | high priority |
+| info | all clear, a reminder while a problem lasts, the start line, `--test` | default priority |
+
+A problem alerts once two polls in a row show it (`--alert-after 2`), and clears once it has been
+gone for 30 minutes (`--clear-after 30m`), so a problem that flickers alerts once. One still there
+is reminded every 24 hours (`--remind-every 24h`). Three failed polls in a row
+(`--control-down-after 3`) warn that SN46 control cannot be reached. `--every 5m` sets the poll
+interval (at least 60s). `--min-level urgent` silences warnings; an alert you got is still
+followed by its all-clear.
 
 ## Build from source
 

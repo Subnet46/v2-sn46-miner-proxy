@@ -264,3 +264,30 @@ fn the_topic_is_saved_under_xdg_config_home_or_home_dot_config_with_mode_600() {
     assert_eq!(load(&path).unwrap(), topic);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_test_posts_one_message_through_the_binary_and_prints_no_secret() {
+    let (url, seen) = capture(vec![]).await;
+    let hotkey = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty";
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sn46-miner"))
+            .args(["watch", "--hotkey", hotkey, "--control", "http://127.0.0.1:1", "--test"])
+            .env("SN46_NTFY_URL", &url)
+            .env("SN46_NTFY_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains("alert: miner 5FHneW46: test from sn46-miner watch (sent, 200)"),
+        "{said}"
+    );
+    no_secret(&said);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("title"), Some("miner 5FHneW46: test from sn46-miner watch"));
+    assert_eq!(seen[0].header("authorization"), Some(&*format!("Bearer {TOKEN}")));
+}
