@@ -3,7 +3,7 @@ name = "sn46-miner"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
-description = "The miner's CLI: register a proxy with the control plane, deregister it, read its status. Signs with the miner's hotkey (sr25519)."
+description = "The miner's CLI: register a proxy with the control plane, deregister it, read its status, watch it and alert the miner over ntfy. Signs with the miner's hotkey (sr25519)."
 
 [lints]
 workspace = true
