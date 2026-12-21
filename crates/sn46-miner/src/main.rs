@@ -3,6 +3,10 @@
 //! `sn46-miner status [--control <url>] --wallet <hotkey file>`
 //! `sn46-miner autoupdate [--control <url>] [--root <hex>] --cvm <id> --compose <template>
 //!     --state <file> [--phala <cli>] [--every <secs>] [--once]`
+//! `sn46-miner watch [--control <url>] (--wallet <hotkey file> | --hotkey <ss58>) [--ntfy <url>]
+//!     [--every 5m] [--alert-after 2] [--clear-after 30m] [--remind-every 24h]
+//!     [--control-down-after 3] [--min-level warning] [--test]`
+//! `sn46-miner watch --new-topic`
 //!
 //! `--control` defaults to [`DEFAULT_CONTROL`] and `--root` to [`DEFAULT_ROOT`].
 
@@ -10,7 +14,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use sn46_miner::control::Control;
-use sn46_miner::{DEFAULT_CONTROL, DEFAULT_ROOT, Wallet};
+use sn46_miner::{DEFAULT_CONTROL, DEFAULT_ROOT, Wallet, flag};
 
 fn usage() -> String {
     format!(
@@ -21,19 +25,27 @@ fn usage() -> String {
   sn46-miner autoupdate [--control <url>] [--root <fleet root hex>] --cvm <cvm id>
                         --compose <template> --state <file> [--phala <cli>] [--every <secs>]
                         [--once]
+  sn46-miner watch      [--control <url>] (--wallet <hotkey file> | --hotkey <ss58>)
+                        [--ntfy <topic url>] [--every 5m] [--alert-after 2] [--clear-after 30m]
+                        [--remind-every 24h] [--control-down-after 3]
+                        [--min-level urgent|warning|info] [--test]
+  sn46-miner watch      --new-topic
+watch's environment:
+  SN46_NTFY_URL    the ntfy topic URL (https) when --ntfy is not given; with neither, the
+                   topic --new-topic saved
+  SN46_NTFY_TOKEN  an ntfy access token (optional), sent as a bearer token
 defaults (override for testing):
   --control {DEFAULT_CONTROL}
   --root    {DEFAULT_ROOT}"
     )
 }
 
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i.saturating_add(1)).cloned())
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|c| c == "watch") {
+        return watch(&args).await;
+    }
     if args.get(1).is_some_and(|c| c == "autoupdate") {
         return match autoupdate_args(&args) {
             Some(a) => run_autoupdate(a).await,
@@ -64,6 +76,29 @@ async fn main() -> ExitCode {
     match answer {
         Ok(body) => say(&String::from_utf8_lossy(&body), 0),
         Err(error) => say(&format!("{command}: {error}"), 1),
+    }
+}
+
+async fn watch(args: &[String]) -> ExitCode {
+    use sn46_miner::watch::{new_topic, parse_args, run};
+    if args.iter().any(|a| a == "--new-topic") {
+        // Alone, so a mistyped command never replaces the saved topic.
+        if args.len() != 3 {
+            return say(&format!("watch: --new-topic takes no other flags\n{}", usage()), 2);
+        }
+        return match new_topic() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => say(&format!("watch: {error}"), 1),
+        };
+    }
+    let ntfy_env = std::env::var("SN46_NTFY_URL").ok();
+    let a = match parse_args(args, ntfy_env.as_deref()) {
+        Ok(a) => a,
+        Err(error) => return say(&format!("watch: {error}\n{}", usage()), 2),
+    };
+    match run(a).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => say(&format!("watch: {error}"), 1),
     }
 }
 

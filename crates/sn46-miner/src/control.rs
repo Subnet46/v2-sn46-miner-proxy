@@ -1,4 +1,5 @@
-//! The control plane's registration API (P5): challenge, register, deregister, status.
+//! The control plane's registration API (P5): challenge, register, deregister, status; and the
+//! HTTPS client the CLI's calls share.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -30,21 +31,16 @@ pub enum ControlError {
     Tls(#[from] rustls::Error),
 }
 
-/// A client for one control plane at `base` (`https://control.example`, or http for a local one).
+/// The HTTPS client the CLI's calls share (http for a local server in tests), with a deadline on
+/// each whole exchange.
 #[derive(Debug)]
-pub struct Control {
-    base: String,
+pub struct Http {
     timeout: std::time::Duration,
     client: Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
 
-impl Control {
-    pub fn new(base: &str) -> Result<Self, ControlError> {
-        Self::with_timeout(base, CALL_TIMEOUT)
-    }
-
-    /// With `timeout` for each whole call, its answer's body included.
-    pub fn with_timeout(base: &str, timeout: std::time::Duration) -> Result<Self, ControlError> {
+impl Http {
+    pub fn new(timeout: std::time::Duration) -> Result<Self, rustls::Error> {
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -58,30 +54,36 @@ impl Control {
             .enable_http1()
             .enable_http2()
             .build();
-        let client = Client::builder(TokioExecutor::new()).build(https);
-        Ok(Self { base: base.trim_end_matches('/').to_owned(), timeout, client })
+        Ok(Self { timeout, client: Client::builder(TokioExecutor::new()).build(https) })
     }
 
-    /// One call, its answer read whole, all within the timeout: control that sends its headers and
-    /// then stalls cannot hang the CLI (Codex pass 1).
-    async fn call(&self, method: &str, path: &str, body: Vec<u8>) -> Result<Vec<u8>, ControlError> {
-        tokio::time::timeout(self.timeout, self.call_untimed(method, path, body))
+    /// Sends `request` and reads its answer whole (at most [`ANSWER_BYTES_MAX`]), all within the
+    /// timeout: a server that sends its headers and then stalls cannot hang the CLI (Codex pass
+    /// 1). Answers the status and the body; errors carry no text of the request.
+    pub async fn exchange(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<(u16, Vec<u8>), ControlError> {
+        tokio::time::timeout(self.timeout, self.exchange_untimed(request))
             .await
             .map_err(|_| ControlError::Unreachable)?
     }
 
-    async fn call_untimed(
-        &self,
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-    ) -> Result<Vec<u8>, ControlError> {
-        let request = Request::builder()
-            .method(method)
-            .uri(format!("{}{path}", self.base))
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(body)))
+    /// Sends `request` and answers its status once the headers arrive, within the timeout. The
+    /// body is not read: a server that took the request and then stalls or cuts its body still
+    /// answered (for ntfy, whose message must not be posted twice).
+    pub async fn status(&self, request: Request<Full<Bytes>>) -> Result<u16, ControlError> {
+        let response = tokio::time::timeout(self.timeout, self.client.request(request))
+            .await
+            .map_err(|_| ControlError::Unreachable)?
             .map_err(|_| ControlError::Unreachable)?;
+        Ok(response.status().as_u16())
+    }
+
+    async fn exchange_untimed(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<(u16, Vec<u8>), ControlError> {
         let response = self.client.request(request).await.map_err(|_| ControlError::Unreachable)?;
         let status = response.status().as_u16();
         let bytes = Limited::new(response.into_body(), ANSWER_BYTES_MAX)
@@ -90,6 +92,37 @@ impl Control {
             .map_err(|_| ControlError::Answer)?
             .to_bytes()
             .to_vec();
+        debug_assert!(bytes.len() <= ANSWER_BYTES_MAX);
+        Ok((status, bytes))
+    }
+}
+
+/// A client for one control plane at `base` (`https://control.example`, or http for a local one).
+#[derive(Debug)]
+pub struct Control {
+    base: String,
+    http: Http,
+}
+
+impl Control {
+    pub fn new(base: &str) -> Result<Self, ControlError> {
+        Self::with_timeout(base, CALL_TIMEOUT)
+    }
+
+    /// With `timeout` for each whole call, its answer's body included.
+    pub fn with_timeout(base: &str, timeout: std::time::Duration) -> Result<Self, ControlError> {
+        Ok(Self { base: base.trim_end_matches('/').to_owned(), http: Http::new(timeout)? })
+    }
+
+    /// One call, its answer read whole within the timeout; a status outside 2xx is refused.
+    async fn call(&self, method: &str, path: &str, body: Vec<u8>) -> Result<Vec<u8>, ControlError> {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| ControlError::Unreachable)?;
+        let (status, bytes) = self.http.exchange(request).await?;
         if !(200..300).contains(&status) {
             let body = String::from_utf8_lossy(&bytes).chars().take(300).collect();
             return Err(ControlError::Refused { status, body });
