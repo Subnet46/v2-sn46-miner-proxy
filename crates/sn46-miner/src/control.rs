@@ -69,6 +69,17 @@ impl Http {
             .map_err(|_| ControlError::Unreachable)?
     }
 
+    /// Sends `request` and answers its status once the headers arrive, within the timeout. The
+    /// body is not read: a server that took the request and then stalls or cuts its body still
+    /// answered (for ntfy, whose message must not be posted twice).
+    pub async fn status(&self, request: Request<Full<Bytes>>) -> Result<u16, ControlError> {
+        let response = tokio::time::timeout(self.timeout, self.client.request(request))
+            .await
+            .map_err(|_| ControlError::Unreachable)?
+            .map_err(|_| ControlError::Unreachable)?;
+        Ok(response.status().as_u16())
+    }
+
     async fn exchange_untimed(
         &self,
         request: Request<Full<Bytes>>,

@@ -8,6 +8,7 @@
 pub mod alert;
 pub mod autoupdate;
 pub mod control;
+pub mod ntfy;
 pub mod wallet;
 
 pub use wallet::Wallet;
